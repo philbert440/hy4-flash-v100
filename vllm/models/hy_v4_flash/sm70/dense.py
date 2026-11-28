@@ -140,7 +140,42 @@ class W8StorageHead(FP16StorageHead):
         if self.w8_group_size not in (64, 128):
             raise ValueError("HY4_W8_HEAD_GROUP_SIZE must be 64 or 128.")
         self.register_buffer("packed_head", None, persistent=False)
+        self._w8_head_top1 = _enabled(speed_setting("HY4_W8_HEAD_TOP1"))
         self.quant_method = _W8HeadMethod()
+
+    def maybe_get_sm70_lm_head_top1_pair(
+        self, hidden_states: torch.Tensor, embedding_bias: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        if (
+            embedding_bias is not None
+            or self.packed_head is None
+            or not hidden_states.is_cuda
+            or not (
+                _enabled(envs.HY4_W8_HEAD_TOP1)
+                if envs.is_set("HY4_W8_HEAD_TOP1")
+                else self._w8_head_top1
+            )
+        ):
+            return None
+        rows = hidden_states.numel() // hidden_states.shape[-1]
+        if not 1 <= rows <= 8:
+            return None
+        load_hy4_sm70_operator("w8_head_top1_pair")
+        x_2d = hidden_states.reshape(rows, hidden_states.shape[-1]).half().contiguous()
+        if x_2d.storage_offset() % 8:
+            x_2d = x_2d.clone()
+        n = self.weight.shape[0]
+        valid_n = n - self.shard_indices.num_org_vocab_padding
+        if valid_n <= 0:
+            return None
+        return torch.ops.hy4_sm70.w8_head_top1_pair(
+            x_2d,
+            self.packed_head,
+            n,
+            valid_n,
+            self.w8_group_size,
+            self.shard_indices.org_vocab_start_index,
+        )
 
 
 _SKINNY_PROJECTIONS = frozenset({

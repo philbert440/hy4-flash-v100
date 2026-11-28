@@ -71,9 +71,28 @@ def pack(weight: torch.Tensor, group_size: int = 128) -> torch.Tensor:
 
 
 def unpack(
-    weight: torch.Tensor, n: int, k: int, dtype=torch.float16, group_size: int = 128
+    weight: torch.Tensor,
+    n: int,
+    k: int,
+    dtype=torch.float16,
+    group_size: int = 128,
+    *,
+    cuda_unpack: bool | None = None,
 ) -> torch.Tensor:
     """Materialize an ordinary matrix for bulk prefill and alternate layouts."""
+    use_cuda_unpack = (
+        speed_setting("HY4_W8_CUDA_UNPACK") if cuda_unpack is None else cuda_unpack
+    )
+    if (
+        weight.is_cuda
+        and dtype == torch.float16
+        and group_size in (32, 64, 128)
+        and use_cuda_unpack
+    ):
+        load_hy4_sm70_operator("w8_unpack_fp16")
+        return torch.ops.hy4_sm70.w8_unpack_fp16(
+            weight.contiguous(), n, k, group_size
+        )
     n_pad = weight.shape[-2]
     leading = weight.shape[:-2]
     groups = (k + group_size - 1) // group_size
@@ -87,16 +106,30 @@ def unpack(
 
 
 def project(
-    x: torch.Tensor, weight: torch.Tensor, n: int, k: int, group_size: int = 128
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    n: int,
+    k: int,
+    group_size: int = 128,
+    *,
+    cuda_unpack: bool | None = None,
+    fused_finish: bool | None = None,
 ) -> torch.Tensor:
     if x.is_cuda and x.dtype == torch.float16 and 1 <= x.shape[-2] <= 8:
         x = x.contiguous()
         if x.storage_offset() % 8 != 0:
             x = x.clone()
+        fused = (
+            speed_setting("HY4_W8_FUSED_FINISH")
+            if fused_finish is None
+            else fused_finish
+        )
         if group_size == 128:
-            return torch.ops.hy4_sm70.w8_projection(x, weight, n)
-        return torch.ops.hy4_sm70.w8_projection_grouped(x, weight, n, group_size)
-    return x @ unpack(weight, n, k, x.dtype, group_size).transpose(-1, -2)
+            return torch.ops.hy4_sm70.w8_projection(x, weight, n, 0, fused)
+        return torch.ops.hy4_sm70.w8_projection_grouped(x, weight, n, group_size, 0, fused)
+    return x @ unpack(
+        weight, n, k, x.dtype, group_size, cuda_unpack=cuda_unpack
+    ).transpose(-1, -2)
 
 
 def _pack_at_load(weight: torch.Tensor, group_size: int = 128) -> torch.Tensor:
@@ -116,6 +149,8 @@ class _W8Linear(UnquantizedLinearMethod):
         self.group_size = group_size
         self.packed_cache = packed_cache
         self.sidecar = sidecar
+        self.cuda_unpack = bool(speed_setting("HY4_W8_CUDA_UNPACK"))
+        self.fused_finish = bool(speed_setting("HY4_W8_FUSED_FINISH"))
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if layer.weight.dtype == torch.uint8:
@@ -137,7 +172,15 @@ class _W8Linear(UnquantizedLinearMethod):
 
     def apply(self, layer, x, bias=None):
         n, k = layer._hy4_w8_shape
-        result = project(x.reshape(-1, k), layer.weight, n, k, self.group_size)
+        result = project(
+            x.reshape(-1, k),
+            layer.weight,
+            n,
+            k,
+            self.group_size,
+            cuda_unpack=self.cuda_unpack,
+            fused_finish=self.fused_finish,
+        )
         result = result.view(*x.shape[:-1], n)
         return result if bias is None else result + bias
 
@@ -170,7 +213,7 @@ def enable_linear(layer: nn.Module | None, weight_class: str) -> bool:
         sidecar = weight_class == "SHARED" and envs.HY4_W8_SHARED_SIDECAR
         if (
             weight_class == "SHARED"
-            and envs.VLLM_HY4_PROFILE in ("fast3", "fast4", "fast5", "fast6", "fast7", "fast8")
+            and envs.VLLM_HY4_PROFILE not in ("reference", "fast", "fast2")
             and not packed_cache
             and not sidecar
         ):
@@ -208,8 +251,18 @@ class _W8Absorbed(UnquantizedLinearMethod):
         _replace_weight(layer, w.new_empty(0))
 
 
-def enable_absorbed(layer: nn.Module, heads: int, nope: int, value: int) -> None:
-    uk, uv = enabled("ATTN"), enabled("UV")
+def enable_absorbed(
+    layer: nn.Module,
+    heads: int,
+    nope: int,
+    value: int,
+    *,
+    weight_class: str | None = None,
+) -> None:
+    if weight_class is None:
+        uk, uv = enabled("ATTN"), enabled("UV")
+    else:
+        uk = uv = enabled(weight_class)
     if (
         (uk or uv)
         and isinstance(layer.quant_method, UnquantizedLinearMethod)
@@ -223,8 +276,21 @@ def enable_absorbed(layer: nn.Module, heads: int, nope: int, value: int) -> None
 
 
 def apply_absorbed(
-    x: torch.Tensor, weight: torch.Tensor, n: int, k: int
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    n: int,
+    k: int,
+    *,
+    cuda_unpack: bool | None = None,
+    fused_finish: bool | None = None,
 ) -> torch.Tensor:
     if weight.dtype == torch.uint8:
-        return project(x, weight, n, k)
+        return project(
+            x,
+            weight,
+            n,
+            k,
+            cuda_unpack=cuda_unpack,
+            fused_finish=fused_finish,
+        )
     return torch.bmm(x, weight.transpose(1, 2))

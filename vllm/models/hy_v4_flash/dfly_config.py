@@ -11,11 +11,24 @@ QUERY_WIDTH = DRAFT_TOKENS + 1
 
 
 def validate_parallel_config(parallel):
-    for name in (
-        "decode_context_parallel_size",
-        "prefill_context_parallel_size",
-        "pipeline_parallel_size",
-    ):
+    from vllm import envs
+    from .profile import _PROFILE_DEFAULTS
+
+    allow_dcp = (
+        envs.HY4_DCP_DFLY
+        if envs.is_set("HY4_DCP_DFLY")
+        else bool(_PROFILE_DEFAULTS[envs.VLLM_HY4_PROFILE].get("HY4_DCP_DFLY", False))
+    )
+    names = (
+        ("prefill_context_parallel_size", "pipeline_parallel_size")
+        if allow_dcp
+        else (
+            "decode_context_parallel_size",
+            "prefill_context_parallel_size",
+            "pipeline_parallel_size",
+        )
+    )
+    for name in names:
         if getattr(parallel, name) != 1:
             raise ValueError(f"Hy4 DFly2 requires {name}=1.")
 

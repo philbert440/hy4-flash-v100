@@ -317,6 +317,34 @@ def _flash_engram_value_kernel(
     tl.store(output_ptr + (token * HC + channel) * DIM + d, output, mask)
 
 
+@triton.jit
+def _flash_engram_dequant_norm_kernel(
+    raw_ptr,
+    scale_ptr,
+    owned_ptr,
+    output_ptr,
+    norm_ptrs,
+    LOCAL_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    row_id = token * LOCAL_HEADS + head
+    owned = tl.load(owned_ptr + row_id) != 0
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < DIM
+    raw = tl.load(raw_ptr + row_id * DIM + offsets, owned & mask, other=0)
+    scale = tl.load(scale_ptr + row_id, owned, other=0).to(tl.float32)
+    row = _e4m3fn_byte_to_float(raw) * scale
+    if len(norm_ptrs) > 0:
+        row = row.to(tl.bfloat16).to(tl.float32)
+        gamma = tl.load(_select_ptr(norm_ptrs, head) + offsets, mask, other=0)
+        row = row * _row_rrms(row, DIM, EPS) * gamma.to(tl.float32)
+    tl.store(output_ptr + row_id * DIM + offsets, row, mask)
+
+
 def flash_engram_gather(
     hashes: torch.Tensor,
     output: torch.Tensor,
@@ -325,7 +353,54 @@ def flash_engram_gather(
 ) -> None:
     table = get_forward_context().no_compile_layers[layer_name]
     local_heads = table.head_end - table.head_start
-    _flash_engram_gather_kernel[(hashes.shape[0], local_heads)](
+    num_tokens = hashes.shape[0]
+    if (
+        getattr(table, "_pf_engram_fast", False)
+        and num_tokens >= 128
+        and hashes.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        n = num_tokens * local_heads
+        dim = table.dim
+        bufs = getattr(flash_engram_gather, "_pf_stage", None)
+        if bufs is None or bufs[0].shape[0] < n or bufs[3].device != output.device or bufs[0].shape[1] != dim:
+            bufs = (
+                torch.empty((n, dim), dtype=torch.uint8, pin_memory=True),
+                torch.empty((n,), dtype=torch.bfloat16, pin_memory=True),
+                torch.empty((n,), dtype=torch.uint8, pin_memory=True),
+                torch.empty((n, dim), dtype=torch.uint8, device=output.device),
+                torch.empty((n,), dtype=torch.bfloat16, device=output.device),
+                torch.empty((n,), dtype=torch.uint8, device=output.device),
+            )
+            flash_engram_gather._pf_stage = bufs
+        pin_w, pin_s, pin_o, gpu_w, gpu_s, gpu_o = bufs
+        weight_cpu = table.storage[: table.local_rows * dim].view(table.local_rows, dim)
+        scale_cpu = table.storage[table.local_rows * dim :].view(torch.bfloat16)
+        idx_cpu = hashes[:, table.head_start : table.head_end].reshape(-1).to("cpu")
+        local = idx_cpu.sub(table.vocab_start)
+        owned = (local >= 0) & (local < table.local_rows)
+        safe = local.clamp_(0, table.local_rows - 1)
+        torch.index_select(weight_cpu, 0, safe, out=pin_w[:n])
+        torch.index_select(scale_cpu, 0, safe, out=pin_s[:n])
+        pin_o[:n].copy_(owned.to(torch.uint8))
+        gpu_w[:n].copy_(pin_w[:n], non_blocking=True)
+        gpu_s[:n].copy_(pin_s[:n], non_blocking=True)
+        gpu_o[:n].copy_(pin_o[:n], non_blocking=True)
+        _flash_engram_dequant_norm_kernel[(num_tokens, local_heads)](
+            gpu_w[:n],
+            gpu_s[:n],
+            gpu_o[:n],
+            output,
+            tuple(norm_weights),
+            LOCAL_HEADS=local_heads,
+            DIM=dim,
+            BLOCK_D=triton.next_power_of_2(dim),
+            EPS=torch.finfo(torch.float32).eps,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+        return
+    _flash_engram_gather_kernel[(num_tokens, local_heads)](
         table._uva_ptr,
         hashes,
         output,
@@ -460,6 +535,7 @@ class FlashEmbedding(nn.Module):
         self.n_hash_cols = len(sizes)
         self.dim = dim
         self.layer_name = prefix
+        self._pf_engram_fast = bool(speed_setting("HY4_PF_ENGRAM_FAST", vllm_config))
         self.use_cuda = vllm_config.device_config.device_type == "cuda"
         self._uva_ptr = 0
         self._uva_view = None
@@ -570,6 +646,7 @@ class FlashEngram(nn.Module):
             )
             set_weight_attrs(projection.bias, {"weight_loader": self._load_bias})
         self._packed_engram = speed_setting("HY4_NODES_ENGRAM")
+        self._pf_engram_fast = bool(speed_setting("HY4_PF_ENGRAM_FAST", vllm_config))
         self.register_buffer("_projection_weight", None, persistent=False)
         self.register_buffer("_projection_bias", None, persistent=False)
         if self._packed_engram:

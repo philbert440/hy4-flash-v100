@@ -625,6 +625,25 @@ class BlockPool:
         else:
             self.free_block_queue.append_n(freed_blocks)
 
+    def move_to_free_tail(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Refresh free cached blocks to the tail (lowest eviction priority)."""
+        if not self.enable_caching:
+            return
+        to_move: list[KVCacheBlock] = []
+        for block in blocks:
+            if (
+                block.ref_cnt == 0
+                and not block.is_null
+                and block.block_hash is not None
+                and block.block_id not in self.warm_blocks
+                and block.prev_free_block is not None
+                and block.next_free_block is not None
+            ):
+                self.free_block_queue.remove(block)
+                to_move.append(block)
+        if to_move:
+            self.free_block_queue.append_n(to_move)
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.
 

@@ -162,12 +162,67 @@ def paged_attention_splitk(
     lse: torch.Tensor | None = None,
     *,
     draft_kv: torch.Tensor | None = None,
+    use_dcp_splitk_cuda: bool | None = None,
 ) -> torch.Tensor:
     rows, heads, dim = q.shape
     splits, latent = partial_acc.shape[-2:]
     out = q.new_empty(
         (rows, heads, latent), dtype=q.dtype if lse is None else torch.float32
     )
+    if (
+        lse is not None
+        and q.is_cuda
+        and q.dtype == torch.float16
+        and cache.dtype == torch.uint8
+        and dim == 576
+        and latent == 512
+        and cache.shape[2] == 656
+        and 1 <= splits <= 32
+        and torch.cuda.get_device_capability(q.device) == (7, 0)
+    ):
+        if use_dcp_splitk_cuda is None:
+            from ..profile import speed_setting
+
+            use_dcp_splitk_cuda = bool(speed_setting("HY4_DCP_SPLITK_CUDA"))
+        if use_dcp_splitk_cuda:
+            from .f7_attn import load_hy4_f7_attn_operator
+
+            load_hy4_f7_attn_operator("attn_splitk_sm70")
+            query_width = int(draft_kv.shape[1]) if draft_kv is not None else 0
+            slots_c = slots if slots.stride(-1) == 1 else slots.contiguous()
+            counts_c = counts if counts.is_contiguous() else counts.contiguous()
+            torch.ops.hy4_f7_attn.attn_splitk_sm70(
+                q,
+                cache,
+                draft_kv,
+                slots_c,
+                counts_c,
+                partial_state,
+                partial_acc,
+                float(scale),
+                splits,
+                query_width,
+                False,
+                True,
+                False,
+            )
+            reduce_dim = min(latent, 64)
+            _decode_merge[(rows, heads, latent // reduce_dim)](
+                partial_state,
+                partial_acc,
+                counts_c,
+                sinks,
+                out,
+                lse,
+                heads,
+                latent,
+                splits,
+                triton.next_power_of_2(splits),
+                16,
+                reduce_dim,
+                num_warps=4,
+            )
+            return out
     _decode_split[(rows, triton.cdiv(heads, 8), splits)](
         q,
         cache,

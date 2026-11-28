@@ -14,27 +14,35 @@ from vllm.models.hy_v4_flash.nvidia.boundary_ar import small_rows
 from vllm.platforms import current_platform
 
 
-def initialize_bridge(enabled: bool) -> None:
+def initialize_bridge(enabled: bool, *, prefill_fast: bool = False) -> None:
     if (
-        enabled
+        (enabled or prefill_fast)
         and current_platform.is_cuda()
         and current_platform.is_device_capability(70)
         and not envs.VLLM_BATCH_INVARIANT
     ):
-        load_hy4_sm70_operator("f7_hc_bridge")
+        if enabled:
+            load_hy4_sm70_operator("f7_hc_bridge")
+        if prefill_fast:
+            load_hy4_sm70_operator("prefill_hc_bridge")
 
 
 def can_bridge(
-    x: torch.Tensor, config: HYV4FlashConfig, enabled: bool | None = None
+    x: torch.Tensor,
+    config: HYV4FlashConfig,
+    enabled: bool | None = None,
+    *,
+    prefill_fast: bool = False,
 ) -> bool:
     if enabled is None:
         enabled = envs.HY4_F7_HC_BRIDGE
+    rows = x.shape[0]
+    row_ok = (enabled and 1 <= rows <= 24) or (prefill_fast and rows > 24)
     return (
-        enabled
+        row_ok
         and triton_ihc_supported(x)
         and current_platform.is_device_capability(70)
         and x.dtype == torch.float16
-        and 1 <= x.shape[0] <= 24
         and config.hc_mult == 4
         and config.hidden_size == 3072
     )
@@ -82,6 +90,23 @@ def bridge(
         pre.hc_eps,
         pre.layernorm_epsilon,
     )
+
+    if streams.shape[0] > 24:
+        use_norm = (
+            norm is not None
+            and norm.weight.dtype == streams.dtype
+            and norm.weight.device == streams.device
+            and norm.weight.is_contiguous()
+            and norm.weight.storage_offset() % 8 == 0
+            and norm.variance_size_override is None
+        )
+        reduced, post, out_streams = torch.ops.hy4_sm70.prefill_hc_bridge(
+            *args,
+            norm.weight if use_norm else None,
+            norm.variance_epsilon if use_norm else 1e-5,
+            True,
+        )
+        return reduced if (use_norm or norm is None) else norm(reduced), post, out_streams
 
     if (
         norm is not None

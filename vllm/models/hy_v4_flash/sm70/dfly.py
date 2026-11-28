@@ -15,7 +15,10 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.models.hy_v4_flash.dfly_config import QUERY_WIDTH
 
+from . import w8
+from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 from .attention import HYV4FlashMLA
+from .dcp import apply_attn_sink
 from .f7_attn import can_use_f7_attn_out, f7_rope_phase_scope, run_f7_attn_out
 from .kernels import (
     _unpack_fp8_ds_mla_torch,
@@ -89,6 +92,48 @@ class DFlyAttention(HYV4FlashMLA):
                 scratch.copy_(pack_fp8_ds_mla_torch(kv_c, k_pe).view_as(scratch))
         else:
             torch.cat((kv_c, k_pe), dim=-1, out=scratch.flatten(0, 1))
+        dcp_group = getattr(self, "dcp_group", None)
+        if q.is_cuda and dcp_group is not None:
+            q_full = dcp_group.all_gather(q.contiguous(), dim=1)
+            lse = q_full.new_empty(q_full.shape[:2], dtype=torch.float32)
+            if getattr(self, "dcp_rank", 0) == 0:
+                counts = (
+                    history.counts[:, None] + workspace.offsets[:QUERY_WIDTH] + 1
+                ).flatten()
+                slots_arg = history.slots
+                draft_arg = scratch
+            else:
+                counts = (
+                    history.counts[:, None]
+                    .expand(-1, QUERY_WIDTH)
+                    .reshape(-1)
+                    .contiguous()
+                )
+                slots_arg = (
+                    history.slots[:, None, :]
+                    .expand(-1, QUERY_WIDTH, -1)
+                    .reshape(q_full.shape[0], -1)
+                )
+                draft_arg = None
+            latent = paged_attention_splitk(
+                q_full,
+                history.cache,
+                slots_arg,
+                counts,
+                None,
+                self.scaling,
+                workspace.state,
+                workspace.accum,
+                lse=lse,
+                draft_kv=draft_arg,
+                use_dcp_splitk_cuda=self._dcp_splitk_cuda,
+            )
+            from .dcp import merge_dcp_sm70
+
+            latent = merge_dcp_sm70(
+                latent, lse, dcp_group, self.learnable_sink_param, fused=self._dcp_fused_merge
+            )
+            return self._project_output(latent, w_uv, hidden, gate_sig=gate_sig)
         if q.is_cuda:
             counts = (
                 history.counts[:, None] + workspace.offsets[:QUERY_WIDTH] + 1
@@ -109,6 +154,7 @@ class DFlyAttention(HYV4FlashMLA):
                     if gate_sig is not None
                     else torch.sigmoid(self.linear_gate(hidden)[0])
                 )
+                dfly_w8 = w_uv.dtype == torch.uint8
                 gated = run_f7_attn_out(
                     q,
                     history.cache,
@@ -121,7 +167,11 @@ class DFlyAttention(HYV4FlashMLA):
                     w_uv,
                     gate_tok,
                     draft_kv=scratch,
+                    prmt_fp8=self._attn3_fp8_prmt if dfly_w8 else None,
+                    narrow_w8=self._attn3_w8_merge if dfly_w8 else None,
                 )
+                if dfly_w8:
+                    return self._output_projection(gated)
                 out = self.o_proj(gated)[0]
                 return (
                     self.post_proj_norm(out) if self.post_proj_norm is not None else out
@@ -136,6 +186,7 @@ class DFlyAttention(HYV4FlashMLA):
                 workspace.state,
                 workspace.accum,
                 draft_kv=scratch,
+                use_dcp_splitk_cuda=self._dcp_splitk_cuda,
             )
         else:
             latent = _attend_torch(
@@ -155,6 +206,7 @@ class DFlyFusion(nn.Module):
         self.enorm = RMSNorm(hidden_size, eps)
         self.hnorm = RMSNorm(hidden_size, eps)
         self.eh_proj = ReplicatedLinear(2 * hidden_size, hidden_size, bias=False)
+        w8.enable_linear(self.eh_proj, "DFLY")
         self.gate = nn.Parameter(torch.empty(hidden_size), requires_grad=False)
 
     def forward(self, anchors, target_hidden):
@@ -180,6 +232,8 @@ class DFlyCorrection(HYV4FeedForward):
             2 * hidden_size, [intermediate, intermediate], bias=False
         )
         self.down_proj = RowParallelLinear(intermediate, hidden_size, bias=False)
+        w8.enable_linear(self.gate_up_proj, "DFLY")
+        w8.enable_linear(self.down_proj, "DFLY")
         self.act_fn = SiluAndMul()
 
     def forward(self, hidden, previous_embed):
@@ -193,13 +247,31 @@ class DFlyLayer(nn.Module):
     def __init__(self, config, target_layer, ffn_width, post_proj_norm):
         super().__init__()
         self.self_attn = DFlyAttention(
-            config, target_layer, "", quant=None, post_proj_norm=post_proj_norm
+            config,
+            target_layer,
+            "",
+            quant=None,
+            post_proj_norm=post_proj_norm,
+            allow_w8=True,
+            w8_class="DFLY",
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.mlp = HYV4FeedForward(config.hidden_size, ffn_width, config.hidden_act)
+        w8.enable_linear(self.mlp.gate_up_proj, "DFLY")
+        w8.enable_linear(self.mlp.down_proj, "DFLY")
+        self._fuse_norm = w8.enabled("DFLY")
 
     def forward(self, positions, hidden, residual, history, workspace):
+        if self._fuse_norm and hidden.is_cuda:
+            if residual is None:
+                residual = hidden
+                normed = self.input_layernorm(hidden)
+            else:
+                normed, residual = self.input_layernorm(hidden, residual)
+            output = self.self_attn(positions, normed, history, workspace)
+            normed, residual = self.post_attention_layernorm(output, residual)
+            return self.mlp(normed), residual
         if residual is not None:
             hidden = hidden + residual
         output = self.self_attn(
@@ -223,6 +295,7 @@ class DFlyModel(nn.Module):
         # Present in the checkpoint. The upstream proposal loop does not use it.
         self.confidence_head = nn.Module()
         self.confidence_head.proj = nn.Linear(hidden, 1)
+        self._fuse_norm = w8.enabled("DFLY")
 
     def forward(self, embeddings, positions, target_hidden, histories, workspace):
         embeddings[::QUERY_WIDTH] = self.mtp_fusion(
@@ -240,6 +313,9 @@ class DFlyModel(nn.Module):
                 embeddings, residual = layer(
                     positions, embeddings, residual, history, workspace
                 )
+        if self._fuse_norm and embeddings.is_cuda:
+            hidden, _ = self.final_norm(embeddings, residual)
+            return hidden
         return self.final_norm(embeddings + residual)
 
     def proposal_hidden(

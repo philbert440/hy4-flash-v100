@@ -346,7 +346,7 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.vllm import OptimizationLevel
-        from vllm.models.hy_v4_flash.profile import initialize_profile
+        from vllm.models.hy_v4_flash.profile import initialize_profile, speed_setting
 
         parallel = vllm_config.parallel_config
         from vllm.platforms import current_platform
@@ -383,7 +383,13 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
             )
 
             validate_parallel_config(parallel)
-            if envs.HY4_F7_HC_BRIDGE:
+            from vllm.models.hy_v4_flash.profile import _PROFILE_DEFAULTS
+            allow_dfly_hc = (
+                envs.HY4_DFLY_HC_BRIDGE
+                if envs.is_set("HY4_DFLY_HC_BRIDGE")
+                else bool(_PROFILE_DEFAULTS[envs.VLLM_HY4_PROFILE].get("HY4_DFLY_HC_BRIDGE", False))
+            )
+            if envs.HY4_F7_HC_BRIDGE and not allow_dfly_hc:
                 raise ValueError(
                     "Hy4 DFly2 does not support HY4_F7_HC_BRIDGE=1. "
                     "Set HY4_F7_HC_BRIDGE=0 to use DFly2."
@@ -425,7 +431,13 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.cp_kv_cache_interleave_size != 1
                 or parallel.dcp_kv_cache_interleave_size > 1
-                or vllm_config.speculative_config is not None
+                or (
+                    vllm_config.speculative_config is not None
+                    and not (
+                        vllm_config.speculative_config.method == "dfly"
+                        and speed_setting("HY4_DCP_DFLY", vllm_config)
+                    )
+                )
             ):
                 raise NotImplementedError(
                     "Hy4 Flash DCP requires TP4, DCP2 or DCP4, interleave 1, "

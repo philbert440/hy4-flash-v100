@@ -8002,21 +8002,25 @@ void awq_moe_indexed_dense_w13_sm70_out(
     torch::Tensor expert_offsets, torch::Tensor dense_expert_ids,
     torch::Tensor ptrs_w, torch::Tensor ptrs_s, int64_t num_experts, int64_t k,
     int64_t n, int64_t group_size) {
-  constexpr int kQwen38TopK = 10;
-  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(1) == 2560 &&
+  const bool is_qwen38_contract =
+      (num_experts == 512 && k == 2560 && n == 320 && group_size == 32 &&
+       input.size(1) == 2560 && input_row_indices.numel() == input.size(0) * 10);
+  const bool is_hy4_contract =
+      (num_experts == 512 && k == 1536 && n == 768 && group_size == 32 &&
+       input.size(1) == 1536 && input_row_indices.numel() == input.size(0) * 16);
+  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 &&
                   input.scalar_type() == torch::kFloat16 && input.is_cuda() &&
                   input.is_contiguous(),
-              "awq_moe_indexed_dense_w13_sm70_out: exact Qwen3.8 CUDA FP16 "
-              "[tokens, 2560] input is required.");
-  TORCH_CHECK(num_experts == 512 && k == 2560 && n == 320 && group_size == 32,
-              "awq_moe_indexed_dense_w13_sm70_out: exact Qwen3.8 TP4 W13 "
-              "g32 contract is required.");
+              "awq_moe_indexed_dense_w13_sm70_out: contiguous CUDA FP16 2D "
+              "input is required.");
   TORCH_CHECK(input_row_indices.is_cuda() &&
                   input_row_indices.scalar_type() == torch::kInt32 &&
-                  input_row_indices.is_contiguous() &&
-                  input_row_indices.numel() == input.size(0) * kQwen38TopK,
-              "awq_moe_indexed_dense_w13_sm70_out: input row indices must "
-              "contain exactly tokens*10 contiguous CUDA int32 entries.");
+                  input_row_indices.is_contiguous(),
+              "awq_moe_indexed_dense_w13_sm70_out: contiguous CUDA int32 "
+              "input_row_indices is required.");
+  TORCH_CHECK(is_qwen38_contract || is_hy4_contract,
+              "awq_moe_indexed_dense_w13_sm70_out: exact Qwen3.8 TP4 W13 g32 "
+              "or Hy4-flash TP4 W13 g32 contract is required.");
   TORCH_CHECK(expert_offsets.is_cuda() &&
                   expert_offsets.scalar_type() == torch::kInt32 &&
                   expert_offsets.is_contiguous() &&

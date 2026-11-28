@@ -78,3 +78,28 @@ def run_idx_tc(
     )
     ops.select(logits, lengths, slots, sorted_groups, ratio, group_topk, 1, 0)
     return sorted_groups
+
+
+def run_idx_tc_scores(
+    query: torch.Tensor,
+    weights: torch.Tensor,
+    pool: torch.Tensor,
+    table: torch.Tensor,
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    ratio: int,
+    group_topk: int,
+    pages_per_block: int,
+    world: int = 1,
+    rank: int = 0,
+    query_width: int = 1,
+) -> torch.Tensor:
+    """Score live local groups using SM70 Tensor Cores (supports DCP world > 1)."""
+    load_idx_tc()
+    torch.ops.hy4_idx_tc.scores(
+        query, weights, pool, table, logits, lengths, slots,
+        ratio, group_topk, pages_per_block, world, rank, query_width, False,
+    )
+    return logits

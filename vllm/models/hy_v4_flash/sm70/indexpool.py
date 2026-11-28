@@ -45,7 +45,7 @@ from .f7_next import (
     run_f7_idx_update,
 )
 
-from .idx_tc import can_use_idx_tc, run_idx_tc
+from .idx_tc import can_use_idx_tc, run_idx_tc, run_idx_tc_scores
 from .rotary import apply_rotary, rotary_phases, span_tokens
 
 if TYPE_CHECKING:
@@ -136,6 +136,7 @@ class FlashCompressedIndexer(nn.Module):
         self.eps = config.rms_norm_eps
         self._f7_idx_fuse = speed_setting("HY4_F7_IDX_FUSE", vllm_config)
         self._idx_tc = speed_setting("HY4_IDX_TC", vllm_config)
+        self._dcp_idx_tc = speed_setting("HY4_DCP_IDX_TC", vllm_config)
         model_config = vllm_config.model_config
         self.pos_dims = (
             3
@@ -201,6 +202,14 @@ class FlashCompressedIndexer(nn.Module):
                 dcp_sharded=self.dcp_world > 1,
             ),
         )
+        self._pf_q_fuse = bool(speed_setting("HY4_PF_Q_FUSE", vllm_config))
+        self._pf_idx_tc = bool(speed_setting("HY4_PF_IDX_TC", vllm_config))
+        if self._pf_idx_tc:
+            from .idx_tc import load_idx_tc
+            load_idx_tc()
+        if self._pf_q_fuse:
+            from .f7_attn import load_hy4_f7_attn_operator
+            load_hy4_f7_attn_operator("rope_tail_sm70")
         self.tail_cache = FlashCache(
             vllm_config,
             f"{prefix}.tail_cache",
@@ -216,6 +225,14 @@ class FlashCompressedIndexer(nn.Module):
     def _rotate(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> torch.Tensor:
+        if (
+            self._pf_q_fuse
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and x.dim() in (2, 3)
+            and x.stride(-1) == 1
+        ):
+            return torch.ops.hy4_f7_attn.rope_tail_sm70(x, cos, sin, self.rope_dim)
         return torch.cat(
             (
                 x[..., : -self.rope_dim],
@@ -415,6 +432,8 @@ class FlashCompressedIndexer(nn.Module):
             self.dim,
             page,
             self.k_cache.spec.storage_block_size // page,
+            self.dcp_world,
+            self.dcp_rank,
         )
         if bypass_history:
             return None
@@ -446,9 +465,12 @@ class FlashCompressedIndexer(nn.Module):
             # Standalone fixtures may omit the model limit.
             groups = groups or table.shape[1] * self.k_cache.spec.storage_block_size
         elif self.dcp_group is not None:
-            (logits,) = current_workspace_manager().get_simultaneous(
-                ((rows, groups), torch.float32)
-            )
+            if workspace.logits.shape[0] >= rows and workspace.logits.shape[1] == groups:
+                logits = workspace.logits[:rows]
+            else:
+                (logits,) = current_workspace_manager().get_simultaneous(
+                    ((rows, groups), torch.float32)
+                )
         else:
             groups = workspace.logits.shape[1]
             if groups == 0:
@@ -493,23 +515,46 @@ class FlashCompressedIndexer(nn.Module):
                 pages_per_block=pages_per_block,
                 query_width=query_width,
             )
-        logits = index_scores(
-            query,
-            weights,
-            pool,
-            table,
-            0,
-            groups,
-            self.ratio,
-            pages_per_block,
-            logits=logits,
-            lengths=lengths,
-            slots=slots,
-            group_topk=self.history + 1,
-            world=self.dcp_world,
-            rank=self.dcp_rank,
-            query_width=query_width,
-        )
+        if (
+            self._idx_tc
+            and self.dcp_group is not None
+            and logits is not None
+            and self._dcp_idx_tc
+            and can_use_idx_tc(query, weights, pool, query_width)
+        ):
+            logits = run_idx_tc_scores(
+                query,
+                weights,
+                pool,
+                table,
+                logits,
+                lengths,
+                slots,
+                ratio=self.ratio,
+                group_topk=self.history + 1,
+                pages_per_block=pages_per_block,
+                world=self.dcp_world,
+                rank=self.dcp_rank,
+                query_width=query_width,
+            )
+        else:
+            logits = index_scores(
+                query,
+                weights,
+                pool,
+                table,
+                0,
+                groups,
+                self.ratio,
+                pages_per_block,
+                logits=logits,
+                lengths=lengths,
+                slots=slots,
+                group_topk=self.history + 1,
+                world=self.dcp_world,
+                rank=self.dcp_rank,
+                query_width=query_width,
+            )
         if self.dcp_group is not None:
             lengths = lengths[:rows]
             upper = ((lengths - 1) // self.ratio).masked_fill(
@@ -741,12 +786,93 @@ class FlashCompressedIndexer(nn.Module):
             first = prefix + full_end - begin
             groups = cdiv(length, self.ratio * self.dcp_world)
             chunk = max(1, self.logits_budget // groups)
+            use_pf_idx_tc = (
+                self._pf_idx_tc
+                and query.is_cuda
+                and can_use_idx_tc(query, weights, pool, 1)
+            )
+            groups_pad = (groups + 3) & ~3
             for start in range(0, end - full_end, chunk):
                 stop = start + chunk
                 q, w = query[start:stop], weights[start:stop]
+                rows_c = q.shape[0]
                 logical = torch.arange(
-                    first + start, first + start + q.shape[0], device=q.device
+                    first + start, first + start + rows_c, device=q.device
                 )
+                if use_pf_idx_tc:
+                    logits_buf = q.new_empty((rows_c, groups_pad), dtype=torch.float32)
+                    lengths_c = (logical + 1).to(torch.int32)
+                    slots_c = torch.zeros(rows_c, dtype=torch.int32, device=q.device)
+                    fill_tail = self.dcp_group is not None
+                    aligned = (rows_c // 8) * 8
+                    if aligned > 0:
+                        tbl_a = table.unsqueeze(0).expand(aligned // 8, -1)
+                        torch.ops.hy4_idx_tc.scores(
+                            q[:aligned],
+                            w[:aligned],
+                            pool,
+                            tbl_a,
+                            logits_buf[:aligned, :groups] if fill_tail else logits_buf[:aligned],
+                            lengths_c[:aligned],
+                            slots_c[:aligned],
+                            self.ratio,
+                            self.history + 1,
+                            pages_per_block,
+                            self.dcp_world,
+                            self.dcp_rank,
+                            8,
+                            fill_tail,
+                        )
+                    if aligned < rows_c:
+                        rem = rows_c - aligned
+                        tbl_r = table.unsqueeze(0).expand(rem, -1)
+                        torch.ops.hy4_idx_tc.scores(
+                            q[aligned:],
+                            w[aligned:],
+                            pool,
+                            tbl_r,
+                            logits_buf[aligned:, :groups] if fill_tail else logits_buf[aligned:],
+                            lengths_c[aligned:],
+                            slots_c[aligned:],
+                            self.ratio,
+                            self.history + 1,
+                            pages_per_block,
+                            self.dcp_world,
+                            self.dcp_rank,
+                            1,
+                            fill_tail,
+                        )
+                    if self.dcp_group is not None:
+                        local_lengths = self.local_lengths(logical // self.ratio)
+                        selected = select_history(
+                            logits_buf[:, :groups], local_lengths, self.dcp_group
+                        )
+                        torch.ops.hy4_idx_tc.expand_groups(
+                            selected.to(torch.int64),
+                            logical,
+                            output[full_end + start : full_end + start + rows_c],
+                            self.ratio,
+                        )
+                    else:
+                        selected = q.new_empty((rows_c, self.history), dtype=torch.int64)
+                        torch.ops.hy4_idx_tc.select(
+                            logits_buf,
+                            lengths_c,
+                            slots_c,
+                            selected,
+                            self.ratio,
+                            self.history + 1,
+                            1,
+                            0,
+                        )
+                        torch.ops.hy4_idx_tc.expand_groups(
+                            selected,
+                            logical,
+                            output[full_end + start : full_end + start + rows_c],
+                            self.ratio,
+                        )
+                    del logits_buf
+                    continue
                 if q.is_cuda:
                     logits = index_prefill_scores(
                         q,

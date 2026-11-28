@@ -92,7 +92,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         previous_post: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         split_big_mix = getattr(self, "_bridge_split_big_mix", False)
-        if getattr(self, "_bridge_rms", False):
+        if getattr(self, "_bridge_rms", False) or streams.shape[0] > 24:
             hidden, post, streams = bridge(
                 self.hc_attn_layer, streams, previous, previous_post,
                 norm=self.input_layernorm, split_big_mix=split_big_mix,
@@ -122,8 +122,9 @@ class HYV4FlashModel(HYV4Model):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._init_expert_mapping()
         self._f7_hc_bridge = speed_setting("HY4_F7_HC_BRIDGE", vllm_config)
+        self._pf_hc_fast = bool(speed_setting("HY4_PF_HC_FAST", vllm_config))
         if self.enable_ihc:
-            initialize_bridge(self._f7_hc_bridge)
+            initialize_bridge(self._f7_hc_bridge, prefill_fast=self._pf_hc_fast)
         self.engram_hash = None
         self.engram_indices = {
             layer_id - 1: index
@@ -175,7 +176,9 @@ class HYV4FlashModel(HYV4Model):
                 self.layers[0].self_attn.attn.prefix,
                 hashes,
             )
-        if self.enable_ihc and can_bridge(hidden, self.config, self._f7_hc_bridge):
+        if self.enable_ihc and can_bridge(
+            hidden, self.config, self._f7_hc_bridge, prefill_fast=self._pf_hc_fast
+        ):
             hidden = self._forward_f7_ihc_layers(positions, hidden, hashes)
             return self.norm(self.hc_head(hidden))
         residual = None

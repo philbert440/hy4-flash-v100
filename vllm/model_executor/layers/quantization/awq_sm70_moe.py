@@ -179,25 +179,38 @@ def _use_qwen38_indexed_prefill(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
-    """Admit only the exact Qwen3.8 TP4 g32 W13 prefill contract."""
-    return bool(
-        getattr(layer, "sm70_awq_qwen38_indexed_prefill", False)
-        and getattr(layer, "sm70_awq_moe_batched_gemm", False)
+    """Admit Qwen3.8 TP4 g32 or opted-in Hy4-flash TP4 g32 W13 prefill contract."""
+    if not (
+        getattr(layer, "sm70_awq_moe_batched_gemm", False)
         and x.ndim == 2
         and x.shape[0] >= _QWEN38_INDEXED_PREFILL_MIN_TOKENS
-        and x.shape[1] == 2560
         and x.dtype == torch.float16
         and x.is_contiguous()
-        and topk_ids.shape == (x.shape[0], 10)
         and int(layer.moe_config.tp_size) == 4
         and int(layer.sm70_num_experts) == 512
-        and int(layer.sm70_hidden_logical_size) == 2560
-        and int(layer.sm70_intermediate_size) == 160
-        and int(layer.sm70_w13_k_dim) == 2560
-        and int(layer.sm70_w13_n_dim) == 320
         and int(layer.sm70_awq_checkpoint_group_size) == 32
         and int(layer.sm70_awq_group_size) == 32
-    )
+    ):
+        return False
+    if getattr(layer, "sm70_awq_qwen38_indexed_prefill", False):
+        return bool(
+            x.shape[1] == 2560
+            and topk_ids.shape == (x.shape[0], 10)
+            and int(layer.sm70_hidden_logical_size) == 2560
+            and int(layer.sm70_intermediate_size) == 160
+            and int(layer.sm70_w13_k_dim) == 2560
+            and int(layer.sm70_w13_n_dim) == 320
+        )
+    if getattr(layer, "sm70_awq_hy4_indexed_prefill", False):
+        return bool(
+            x.shape[1] == 1536
+            and topk_ids.shape == (x.shape[0], 16)
+            and int(layer.sm70_hidden_logical_size) == 1536
+            and int(layer.sm70_intermediate_size) == 384
+            and int(layer.sm70_w13_k_dim) == 1536
+            and int(layer.sm70_w13_n_dim) == 768
+        )
+    return False
 
 
 def _use_qwen38_chunked_w2(
@@ -791,6 +804,24 @@ class AWQSM70MoEMethod(Sm70MoEMethodBase):
         layer.sm70_awq_qwen38_indexed_prefill = bool(
             indexed_prefill_contract
             and indexed_prefill_requested
+            and indexed_prefill_available
+        )
+        from vllm.models.hy_v4_flash.profile import speed_setting as _hy4_speed_setting
+        hy4_indexed_contract = bool(
+            batched_gemm
+            and self.group_size == 32
+            and int(layer.moe_config.tp_size) == 4
+            and self.moe.experts_per_token == 16
+            and num_experts == 512
+            and hidden_logical_size == 1536
+            and intermediate_logical_size == 384
+            and layer.sm70_w13_k_dim == 1536
+            and layer.sm70_w13_n_dim == 768
+            and checkpoint_group_size == 32
+        )
+        layer.sm70_awq_hy4_indexed_prefill = bool(
+            hy4_indexed_contract
+            and bool(_hy4_speed_setting("HY4_PF_MOE_INDEXED"))
             and indexed_prefill_available
         )
         layer.sm70_awq_qwen38_active_grouped_decode = bool(

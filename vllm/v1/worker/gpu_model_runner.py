@@ -8536,6 +8536,7 @@ class GPUModelRunner(
         logits: torch.Tensor | None,
         hidden_states: torch.Tensor,
         num_scheduled_tokens: int,
+        prefetched_sampled: tuple[torch.cuda.Event, torch.Tensor] | None = None,
     ) -> tuple[
         dict[str, int],
         LogprobsLists | None,
@@ -8586,7 +8587,22 @@ class GPUModelRunner(
 
             # Get the valid generated tokens.
             max_gen_len = sampled_token_ids.shape[-1]
-            if max_gen_len == 1:
+            if prefetched_sampled is not None:
+                d2h_event, sampled_cpu = prefetched_sampled
+                d2h_event.synchronize()
+                if max_gen_len == 1:
+                    valid_sampled_token_ids = sampled_cpu.tolist()
+                    for i in discard_sampled_tokens_req_indices:
+                        valid_sampled_token_ids[int(i)].clear()
+                else:
+                    arr = sampled_cpu.numpy()
+                    valid_mask = (arr != -1) & (arr < self.input_batch.vocab_size)
+                    if len(discard_sampled_tokens_req_indices) > 0:
+                        valid_mask[discard_sampled_tokens_req_indices] = False
+                    valid_sampled_token_ids = [
+                        row[valid_mask[i]].tolist() for i, row in enumerate(arr)
+                    ]
+            elif max_gen_len == 1:
                 # No spec decode tokens.
                 valid_sampled_token_ids = self._to_list(sampled_token_ids)
                 # Mask out the sampled tokens that should not be sampled.
@@ -10195,6 +10211,8 @@ class GPUModelRunner(
 
         spec_config = self.speculative_config
         propose_drafts_after_bookkeeping = False
+        hy4_dfly_prefetched_sampled: tuple[torch.cuda.Event, torch.Tensor] | None = None
+        hy4_dfly_gpu_staged = False
         if spec_config is not None:
             # DFly validates each accepted anchor against its context limit.
             dfly = spec_config.method == "dfly"
@@ -10257,6 +10275,67 @@ class GPUModelRunner(
                     self._copy_valid_sampled_token_count(
                         next_token_ids, valid_sampled_tokens_count
                     )
+            elif (
+                dfly
+                and input_fits_in_drafter
+                and not self.use_async_scheduling
+                and not envs.VLLM_COMPUTE_NANS_IN_LOGITS
+                and not self.routed_experts_initialized
+                and sampler_output.logprobs_tensors is None
+                and self._hy4_dfly_can_defer(scheduler_output)
+                and cast("DFlyProposer", self.drafter).can_propose_gpu_c1(
+                    self.input_batch.num_reqs
+                )
+            ):
+                # Start D2H of sampled_token_ids on a dedicated copy stream
+                # waiting only on verify+sampling, then launch DFly score +
+                # pickers immediately on the default stream with zero host sync.
+                sampled_gpu = sampler_output.sampled_token_ids
+                w = sampled_gpu.shape[-1]
+                d2h_stream = getattr(self, "_hy4_dfly_d2h_stream", None)
+                if d2h_stream is None:
+                    d2h_stream = torch.cuda.Stream(device=self.device)
+                    self._hy4_dfly_d2h_stream = d2h_stream
+                    self._hy4_dfly_verify_done = torch.cuda.Event()
+                    self._hy4_dfly_d2h_done = torch.cuda.Event()
+                    self._hy4_dfly_sampled_cpu = torch.empty(
+                        (1, 8),
+                        dtype=sampled_gpu.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                if self._hy4_dfly_sampled_cpu.shape[1] < w or self._hy4_dfly_sampled_cpu.dtype != sampled_gpu.dtype:
+                    self._hy4_dfly_sampled_cpu = torch.empty(
+                        (1, max(8, w)),
+                        dtype=sampled_gpu.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                default_stream = torch.cuda.current_stream()
+                self._hy4_dfly_verify_done.record(default_stream)
+                sampled_cpu_view = self._hy4_dfly_sampled_cpu[:, :w]
+                with torch.cuda.stream(d2h_stream):
+                    d2h_stream.wait_event(self._hy4_dfly_verify_done)
+                    sampled_cpu_view.copy_(sampled_gpu, non_blocking=True)
+                    self._hy4_dfly_d2h_done.record(d2h_stream)
+                hy4_dfly_prefetched_sampled = (self._hy4_dfly_d2h_done, sampled_cpu_view)
+
+                drafter = cast("DFlyProposer", self.drafter)
+                self._draft_token_ids = drafter.propose_gpu_c1(
+                    sampled_gpu,
+                    hidden_states,
+                    self.input_batch.vocab_size,
+                )
+                if drafter.deferred is not None:
+                    rows, proposed = drafter.deferred
+                    drafter.deferred = None
+                    req_ids = self.input_batch.req_ids
+                    self._hy4_dfly_deferred = (
+                        {req_ids[row]: index for index, row in enumerate(rows)},
+                        proposed,
+                    )
+                self._copy_draft_token_ids_to_cpu(scheduler_output)
+                hy4_dfly_gpu_staged = True
             else:
                 propose_drafts_after_bookkeeping = input_fits_in_drafter
 
@@ -10306,7 +10385,14 @@ class GPUModelRunner(
                 logits,
                 hidden_states,
                 scheduler_output.total_num_scheduled_tokens,
+                prefetched_sampled=hy4_dfly_prefetched_sampled,
             )
+            if hy4_dfly_gpu_staged and (
+                not valid_sampled_token_ids or not valid_sampled_token_ids[0]
+            ):
+                self._hy4_dfly_deferred = None
+                cast("DFlyProposer", self.drafter).late = None
+                self._draft_token_ids = [[] for _ in valid_sampled_token_ids]
             self._step_profiler.finish(
                 None if mtp_profile_ctx is None else mtp_profile_ctx["events"],
                 "bookkeeping",

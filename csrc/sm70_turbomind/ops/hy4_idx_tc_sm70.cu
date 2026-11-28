@@ -444,6 +444,69 @@ void idx_tc_select(const at::Tensor& logits, const at::Tensor& lengths, const at
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+__global__ void idx_tc_expand_groups_kernel(
+    const int64_t* __restrict__ selected,
+    int64_t sel_stride,
+    const int64_t* __restrict__ positions,
+    int32_t* __restrict__ out,
+    int64_t out_stride,
+    int history,
+    int ratio) {
+  const int row = blockIdx.x;
+  const int64_t* sel_row = selected + static_cast<int64_t>(row) * sel_stride;
+  int32_t* out_row = out + static_cast<int64_t>(row) * out_stride;
+  const int64_t pos = positions[row];
+
+  for (int g = threadIdx.x; g <= history; g += blockDim.x) {
+    if (g < history) {
+      const int32_t base = static_cast<int32_t>(sel_row[g]) * ratio;
+      if (ratio == 4) {
+        *reinterpret_cast<int4*>(out_row + g * 4) =
+            make_int4(base, base + 1, base + 2, base + 3);
+      } else {
+        for (int r = 0; r < ratio; ++r) {
+          out_row[g * ratio + r] = base + r;
+        }
+      }
+    } else {
+      const int64_t base = (pos / ratio) * ratio;
+      for (int r = 0; r < ratio; ++r) {
+        const int64_t t = base + r;
+        out_row[history * ratio + r] = (t <= pos) ? static_cast<int32_t>(t) : -1;
+      }
+    }
+  }
+}
+
+void idx_tc_expand_groups(const at::Tensor& selected, const at::Tensor& positions,
+                          at::Tensor& out, int64_t ratio) {
+  const int64_t rows = selected.size(0);
+  const int64_t history = selected.size(1);
+  TORCH_CHECK(selected.is_cuda() && selected.scalar_type() == at::kLong &&
+              selected.dim() == 2 && selected.stride(1) == 1);
+  TORCH_CHECK(positions.is_cuda() && positions.scalar_type() == at::kLong &&
+              positions.dim() == 1 && positions.size(0) == rows);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kInt &&
+              out.dim() == 2 && out.stride(1) == 1 &&
+              out.size(0) == rows && out.size(1) == (history + 1) * ratio);
+  if (rows == 0) return;
+  auto pos_c = positions.contiguous();
+  const c10::cuda::CUDAGuard guard(selected.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  idx_tc_expand_groups_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+      selected.const_data_ptr<int64_t>(),
+      selected.stride(0),
+      pos_c.const_data_ptr<int64_t>(),
+      out.mutable_data_ptr<int32_t>(),
+      out.stride(0),
+      static_cast<int>(history),
+      static_cast<int>(ratio));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void idx_tc_expand_groups_meta(const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t) {}
+
 void idx_tc_scores_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                         const at::Tensor&, at::Tensor&, const at::Tensor&, const at::Tensor&,
                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
@@ -458,6 +521,8 @@ TORCH_LIBRARY(hy4_idx_tc, m) {
       "Tensor lengths, Tensor slots, int ratio, int group_topk, int pages_per_block,"
       "int world, int rank, int width, bool fill) -> ()");
   m.def(
+      "expand_groups(Tensor selected, Tensor positions, Tensor(a!) out, int ratio) -> ()");
+  m.def(
       "select(Tensor logits, Tensor lengths, Tensor slots, Tensor(a!) out,"
       "int ratio, int group_topk, int world, int rank) -> ()");
 }
@@ -465,9 +530,11 @@ TORCH_LIBRARY(hy4_idx_tc, m) {
 TORCH_LIBRARY_IMPL(hy4_idx_tc, CUDA, m) {
   m.impl("scores", &idx_tc_scores);
   m.impl("select", &idx_tc_select);
+  m.impl("expand_groups", &idx_tc_expand_groups);
 }
 
 TORCH_LIBRARY_IMPL(hy4_idx_tc, Meta, m) {
   m.impl("scores", &idx_tc_scores_meta);
   m.impl("select", &idx_tc_select_meta);
+  m.impl("expand_groups", &idx_tc_expand_groups_meta);
 }

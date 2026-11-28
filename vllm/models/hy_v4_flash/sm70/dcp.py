@@ -93,3 +93,46 @@ def apply_attn_sink(
 ) -> torch.Tensor:
     scale = torch.exp(lse - torch.logaddexp(lse, attn_sink.to(lse.dtype)))
     return out * scale.to(out.dtype).unsqueeze(-1)
+
+
+def merge_dcp_sm70(
+    latent: torch.Tensor,
+    lse: torch.Tensor,
+    dcp_group: GroupCoordinator,
+    attn_sink: torch.Tensor,
+    *,
+    fused: bool = False,
+) -> torch.Tensor:
+    if (
+        fused
+        and latent.is_cuda
+        and latent.dtype == torch.float32
+        and lse.dtype == torch.float32
+        and dcp_group.world_size > 1
+    ):
+        import torch.distributed as dist
+        from vllm.v1.attention.ops.dcp_alltoall import _dcp_a2a_send_recv_buffers
+
+        ws = dcp_group.world_size
+        B, H, D = latent.shape
+        h_per_rank = H // ws
+        send_buf, recv_buf = _dcp_a2a_send_recv_buffers(
+            (ws, B, h_per_rank, D + 1),
+            device=latent.device,
+            dtype=torch.float32,
+        )
+        torch.ops.hy4_f7_attn.dcp_a2a_pack_sm70(latent, lse, send_buf)
+        work = dist.all_to_all_single(
+            recv_buf.view(-1),
+            send_buf.view(-1),
+            group=dcp_group.device_group,
+            async_op=True,
+        )
+        work.wait()
+        return torch.ops.hy4_f7_attn.dcp_a2a_combine_sink_sm70(recv_buf, attn_sink)
+    from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
+
+    out, global_lse = dcp_a2a_lse_reduce(
+        latent, lse, dcp_group, return_lse=True, is_lse_base_on_e=True
+    )
+    return apply_attn_sink(out.half(), global_lse, attn_sink)

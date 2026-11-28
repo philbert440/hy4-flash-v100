@@ -81,6 +81,29 @@ _FAST11_DEFAULTS = _FAST10_DEFAULTS | _FAST11_ADDITIONS
 _FAST13_ADDITIONS = {"HY4_IDX_TC": True, "HY4_DCONF2_LATE_WIDTH": True}
 _FAST13_DEFAULTS = _FAST11_DEFAULTS | _FAST13_ADDITIONS
 _FAST14_ADDITIONS = {"HY4_PF_ATTN_TC": True, "HY4_PF_ATTN_FIX": 8}
+_FAST14_DEFAULTS = _FAST13_DEFAULTS | _FAST14_ADDITIONS
+_FAST15_ADDITIONS = {
+    "HY4_W8_DFLY": True,
+    "HY4_DFLY_GPU_STAGE": True,
+    "HY4_W8_CUDA_UNPACK": True,
+    "HY4_W8_HEAD_TOP1": True,
+    "HY4_ATTN4B_SWA_TENSOR_WIDE": True,
+    "HY4_PF_SWA_H16": True,
+    "HY4_PF_SWA_GEMM": True,
+    "HY4_PF_HC_FAST": True,
+    "HY4_PF_DSA_UNION": True,
+    "HY4_PF_Q_FUSE": True,
+    "HY4_PF_ENGRAM_FAST": True,
+    "HY4_PF_IDX_TC": True,
+    "HY4_PF_MOE_INDEXED": True,
+    "HY4_DFLY_HC_BRIDGE": True,
+    "HY4_DCP_FUSED_MERGE": True,
+    "HY4_DCP_SWA_FAST": True,
+    "HY4_DCP_IDX_TC": True,
+    "HY4_DCP_DFLY": True,
+    "HY4_DCP_SPLITK_CUDA": True,
+}
+_FAST15_DEFAULTS = _FAST14_DEFAULTS | _FAST15_ADDITIONS
 _PROFILE_DEFAULTS = {
     "reference": {},
     "fast": _FAST_DEFAULTS,
@@ -95,7 +118,8 @@ _PROFILE_DEFAULTS = {
     "fast10": _FAST10_DEFAULTS,
     "fast11": _FAST11_DEFAULTS,
     "fast13": _FAST13_DEFAULTS,
-    "fast14": _FAST13_DEFAULTS | _FAST14_ADDITIONS,
+    "fast14": _FAST14_DEFAULTS,
+    "fast15": _FAST15_DEFAULTS,
 }
 
 
@@ -122,10 +146,17 @@ def _exclusions(
     if model.uses_mrope:
         for name in ("VLLM_HY4_POSITION_FUSION", "HY4_F7_ATTN_PREP"):
             reasons[name] = "unsupported for image positions"
-    if parallel.decode_context_parallel_size > 1:
+    if parallel.decode_context_parallel_size > 1 and not (
+        envs.HY4_DCP_SWA_FAST or (defaults and defaults.get("HY4_DCP_SWA_FAST", False))
+    ):
         reasons["HY4_F7_ATTN_OUT"] = "excluded by cache sharding"
 
-    if config.speculative_config is not None:
+    allow_dfly_hc = (
+        envs.HY4_DFLY_HC_BRIDGE
+        if envs.is_set("HY4_DFLY_HC_BRIDGE")
+        else bool(defaults and defaults.get("HY4_DFLY_HC_BRIDGE", False))
+    )
+    if config.speculative_config is not None and not allow_dfly_hc:
         reasons["HY4_F7_HC_BRIDGE"] = "excluded by DFly2"
     elif envs.VLLM_BATCH_INVARIANT:
         reasons["HY4_F7_HC_BRIDGE"] = "excluded by batch-invariant mode"
@@ -137,7 +168,10 @@ def _exclusions(
         reasons["HY4_F7_HC_BRIDGE"] = "requires four hyper-connection streams"
 
     if getattr(config.speculative_config, "method", None) != "dfly":
-        draft_only = _FAST11_ADDITIONS.keys() | {"HY4_DCONF2_LATE_WIDTH"}
+        draft_only = (
+            _FAST11_ADDITIONS.keys()
+            | {"HY4_DCONF2_LATE_WIDTH", "HY4_W8_DFLY", "HY4_DFLY_GPU_STAGE"}
+        )
         reasons.update(dict.fromkeys(defaults.keys() & draft_only, "requires DFly2"))
 
     if not envs.VLLM_USE_FUSED_MOE_GROUPED_TOPK:
@@ -170,7 +204,10 @@ def _exclusions(
     if "VLLM_HY4_EXPERT_UNION_FOLD" in defaults and "VLLM_HY4_EXPERT_KERNEL" in reasons:
         reasons["VLLM_HY4_EXPERT_UNION_FOLD"] = reasons["VLLM_HY4_EXPERT_KERNEL"]
     if envs.VLLM_BATCH_INVARIANT:
-        for name in (_FAST3_ADDITIONS.keys() | {"HY4_W8_HEAD"}) & defaults.keys():
+        for name in (
+            _FAST3_ADDITIONS.keys()
+            | {"HY4_W8_HEAD", "HY4_W8_DFLY", "HY4_W8_HEAD_TOP1", "HY4_PF_HC_FAST"}
+        ) & defaults.keys():
             if name.startswith("HY4_W8_"):
                 reasons[name] = "excluded by batch-invariant mode"
     if (
@@ -183,6 +220,14 @@ def _exclusions(
         ("HY4_ATTN3_W8_MERGE", "HY4_F7_ATTN_OUT"),
         ("HY4_ATTN3_FP8_PRMT", "HY4_F7_ATTN_OUT"),
         ("HY4_ATTN4B_SWA_TENSOR", "HY4_ATTN3_FP8_PRMT"),
+        ("HY4_ATTN4B_SWA_TENSOR_WIDE", "HY4_ATTN4B_SWA_TENSOR"),
+        ("HY4_PF_SWA_H16", "HY4_PF_ATTN_TC"),
+        ("HY4_PF_SWA_GEMM", "HY4_PF_SWA_H16"),
+        ("HY4_PF_DSA_UNION", "HY4_PF_ATTN_TC"),
+        ("HY4_PF_IDX_TC", "HY4_IDX_TC"),
+        ("HY4_W8_HEAD_TOP1", "HY4_W8_HEAD"),
+        ("HY4_DFLY_GPU_STAGE", "HY4_DCONF2_LATE_WIDTH"),
+        ("HY4_DCP_IDX_TC", "HY4_IDX_TC"),
         ("HY4_NODES_BRIDGE_RMS", "HY4_F7_HC_BRIDGE"),
         ("HY4_BRIDGE_SPLIT_BIG_MIX", "HY4_F7_HC_BRIDGE"),
         ("HY4_PREP_SPLIT_W8", "HY4_F7_ATTN_PREP"),
@@ -226,7 +271,7 @@ def initialize_profile(config: "VllmConfig") -> None:
     active = []
     inactive = []
     enabled = set()
-    for name in (*_PROFILE_DEFAULTS["fast14"], "HY4_DREV2_WIDE_NORM"):
+    for name in (*_PROFILE_DEFAULTS["fast15"], "HY4_DREV2_WIDE_NORM"):
         if name.startswith("VLLM_HY4_DFLY_") or name == "VLLM_V41_INLINE_DRAFTS":
             continue
         value = speed_setting(name, config)
@@ -346,6 +391,26 @@ def _check_native_ops(enabled: set[str]) -> None:
         ("HY4_EXPERTS3_RING", load_hy4_sm70_operator, ("experts3_ring_fold_out",)),
         ("HY4_EXPERTS4_SHARED", load_hy4_sm70_operator, ("experts4_ring_shared_out",)),
         ("HY4_W8_HEAD", load_hy4_sm70_operator, ("w8_head_projection",)),
+        ("HY4_W8_CUDA_UNPACK", load_hy4_sm70_operator, ("w8_unpack_fp16",)),
+        ("HY4_W8_HEAD_TOP1", load_hy4_sm70_operator, ("w8_head_top1_pair",)),
+        ("HY4_PF_SWA_H16", load_hy4_f7_attn_operator, ("swa_prefill_h16_sm70",)),
+        ("HY4_PF_SWA_GEMM", load_hy4_f7_attn_operator, ("swa_prefill_gemm_sm70",)),
+        ("HY4_PF_HC_FAST", load_hy4_sm70_operator, ("prefill_hc_bridge",)),
+        (
+            "HY4_PF_DSA_UNION",
+            load_hy4_f7_attn_operator,
+            ("dsa_prefill_union_sm70", "dsa_map_slots_sm70"),
+        ),
+        (
+            "HY4_PF_Q_FUSE",
+            load_hy4_f7_attn_operator,
+            ("bmm_q_rope_sm70", "rope_tail_sm70"),
+        ),
+        (
+            "HY4_DCP_FUSED_MERGE",
+            load_hy4_f7_attn_operator,
+            ("dcp_a2a_pack_sm70", "dcp_a2a_combine_sink_sm70"),
+        ),
         ("HY4_F7_ATTN_PREP", load_hy4_f7_attn_operator,
          ("rope_phases_sm70", "attn_qkv_prep_sm70")),
         ("HY4_F7_ATTN_OUT", load_hy4_f7_attn_operator,

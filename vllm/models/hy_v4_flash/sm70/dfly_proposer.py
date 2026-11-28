@@ -182,6 +182,10 @@ class DFlyProposer:
             speed_setting("HY4_DCONF2_LATE_WIDTH", vllm_config)
             and self.confidence_mode != "off"
         )
+        self.gpu_stage = (
+            speed_setting("HY4_DFLY_GPU_STAGE", vllm_config)
+            and self.late_width
+        )
         self.late: tuple[torch.cuda.Event, torch.Tensor] | None = None
         self._late_host: torch.Tensor | None = None
         self.log_confidence = envs.VLLM_HY4_DFLY_LOG_CONFIDENCE
@@ -238,12 +242,17 @@ class DFlyProposer:
             layer: target.model.layers[layer].self_attn
             for layer in self.settings.target_layers
         }
-        for layer, attn in self.target_attention.items():
+        for draft_layer, (layer, attn) in zip(
+            self.backbone.layers, self.target_attention.items(), strict=True
+        ):
             if attn.width != self.settings.topk:
                 raise ValueError(
                     f"DFly target selector width mismatch at layer {layer}"
                 )
             attn._capture_dfly = True
+            draft_layer.self_attn.dcp_group = attn.dcp_group
+            draft_layer.self_attn.dcp_world = attn.dcp_world
+            draft_layer.self_attn.dcp_rank = attn.dcp_rank
 
         packed = self.config.cache_config.cache_dtype == "fp8_ds_mla"
         batch = self.config.scheduler_config.max_num_seqs
@@ -259,10 +268,16 @@ class DFlyProposer:
             device=self.device,
         )
         offsets = torch.arange(rows, dtype=torch.int32, device=self.device)
+        dcp_world = self.config.parallel_config.decode_context_parallel_size
+        ws_width = (
+            self.settings.topk // dcp_world
+            if dcp_world > 1 and speed_setting("HY4_DCP_SPLITK_CUDA", self.config)
+            else (self.settings.topk // dcp_world) + QUERY_WIDTH
+        )
         specs = decode_workspace_specs(
             rows,
-            config.num_attention_heads // tp,
-            self.settings.topk + QUERY_WIDTH,
+            (config.num_attention_heads // tp) * dcp_world,
+            ws_width,
             config.kv_lora_rank,
         )
         state, accum = (
@@ -325,9 +340,10 @@ class DFlyProposer:
         return snapshot
 
     def _history(self, attn, rows: int) -> DraftHistory:
+        local_width = attn.width // attn.dcp_world
         return DraftHistory(
             attn.attn.kv_cache,
-            torch.zeros((rows, attn.width), device=self.device, dtype=torch.int32),
+            torch.zeros((rows, local_width), device=self.device, dtype=torch.int32),
             torch.zeros(rows, device=self.device, dtype=torch.int32),
         )
 
@@ -358,7 +374,11 @@ class DFlyProposer:
         histories = [
             DraftHistory(
                 scratch.new_zeros((1, attn.attn.spec.block_size, scratch.shape[-1])),
-                torch.zeros((batch, attn.width), device=self.device, dtype=torch.int32),
+                torch.zeros(
+                    (batch, attn.width // attn.dcp_world),
+                    device=self.device,
+                    dtype=torch.int32,
+                ),
                 torch.zeros(batch, device=self.device, dtype=torch.int32),
             )
             for attn in self.target_attention.values()
@@ -505,6 +525,90 @@ class DFlyProposer:
             and draft_load_allowed(running, self.max_running, self.draft_graphs)
             and running * QUERY_WIDTH in self.verify_graphs
         )
+
+    def can_propose_gpu_c1(self, num_reqs: int) -> bool:
+        if (
+            not self.gpu_stage
+            or num_reqs != 1
+            or self.gate is not None
+            or self.log_confidence
+            or self.step is None
+            or len(self.step.sources) != 1
+        ):
+            return False
+        step = self.step
+        source = step.sources[0]
+        running = max(step.running or 0, 1)
+        if running != 1 or source.request_row != 0:
+            return False
+        if source.optimistic_anchor + QUERY_WIDTH > self.max_len:
+            return False
+        if not self.load_allows(1, 1):
+            return False
+        graph = self.draft_graphs.get(1)
+        return graph is not None and bool(graph.token_graphs)
+
+    def propose_gpu_c1(
+        self,
+        sampled_token_ids: torch.Tensor,
+        target_hidden: torch.Tensor,
+        vocab_size: int,
+    ) -> list[list[int]]:
+        step, self.step = self.step, None
+        assert step is not None and len(step.sources) == 1
+        source = step.sources[0]
+        graph = self.draft_graphs[1]
+        assert graph.confidence is not None and graph.token_graphs
+        histories = [step.histories[layer] for layer in self.settings.target_layers]
+        snap_base = (
+            source.first_query_row if step.full_snapshot else source.first_candidate
+        )
+        hidden_base = source.first_query_row
+        pos_base = source.optimistic_anchor - source.num_drafts
+        if step.position_deltas is not None:
+            pos_base += step.position_deltas[0]
+
+        w = sampled_token_ids.shape[-1]
+        if w == 1 or source.num_drafts == 0:
+            graph.inputs.anchors.copy_(sampled_token_ids[0, :1])
+            graph.inputs.positions.fill_(pos_base)
+            graph.inputs.hidden.copy_(target_hidden[hidden_base : hidden_base + 1])
+            for dst, src in zip(graph.inputs.histories, histories, strict=True):
+                assert dst.cache is src.cache
+                dst.slots.copy_(src.slots[snap_base : snap_base + 1])
+                dst.counts.copy_(src.counts[snap_base : snap_base + 1])
+        else:
+            row = sampled_token_ids[0]
+            accepted = (
+                ((row != -1) & (row < vocab_size)).sum(dtype=torch.int64) - 1
+            ).clamp_(0, source.num_drafts)
+            idx = accepted.view(1)
+            graph.inputs.anchors.copy_(row.index_select(0, idx))
+            torch.add(idx, pos_base, out=graph.inputs.positions)
+            hidden_idx = idx if hidden_base == 0 else idx + hidden_base
+            torch.index_select(target_hidden, 0, hidden_idx, out=graph.inputs.hidden)
+            snap_idx = idx if snap_base == 0 else idx + snap_base
+            for dst, src in zip(graph.inputs.histories, histories, strict=True):
+                assert dst.cache is src.cache
+                torch.index_select(src.slots, 0, snap_idx, out=dst.slots)
+                torch.index_select(src.counts, 0, snap_idx, out=dst.counts)
+
+        graph.graph.replay()
+        if self._late_host is None:
+            self._late_host = torch.empty(
+                graph.confidence.shape,
+                dtype=graph.confidence.dtype,
+                device="cpu",
+                pin_memory=torch.device(self.device).type == "cuda",
+            )
+        self._late_host.copy_(graph.confidence, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        for token_graph in graph.token_graphs:
+            token_graph.replay()
+        self.late = (event, self._late_host)
+        self.deferred = ((0,), graph.proposed)
+        return [[0] * (QUERY_WIDTH - 1)]
 
     def propose(
         self, sampled: list[list[int]], target_hidden: torch.Tensor, defer: bool = False

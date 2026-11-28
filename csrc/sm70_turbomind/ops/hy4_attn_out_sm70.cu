@@ -23,6 +23,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <torch/all.h>
 #include <torch/library.h>
@@ -405,7 +406,7 @@ void attn_splitk_sm70(
                   static_cast<unsigned>((heads + 7) / 8),
                   static_cast<unsigned>(m));
   if (swa_tensor && is_fp8 && prmt_fp8 && !has_draft && !short_splits &&
-      m >= 2 && m <= 4 && heads == 16 && indices.size(1) <= kShortKeys &&
+      m >= 2 && m <= 24 && heads == 16 && indices.size(1) <= kShortKeys &&
       indices.size(1) <= 32 * max_splits &&
       p.kv_row_stride % 16 == 0 && p.kv_page_stride % 16 == 0 &&
       reinterpret_cast<uintptr_t>(p.kv_cache) % 16 == 0 &&
@@ -1030,6 +1031,313 @@ hy4_paged_prefill(const PrefillParams p) {
   }
 }
 
+
+// =============================================================================
+// Wave 2B: Multi-head (H=16) SWA prefill on 1-pass unpacked FP16 KV
+// Eliminates per-CTA FP8 decode (820x reduction), window_indices materialization,
+// and doubles KV SMEM + pack_halves reuse across all 16 local SWA heads.
+// Bit-exact to hy4_paged_prefill for Mode=0 and Mode=8 (kPrefillPromotePvStep).
+// =============================================================================
+
+template <bool IsFp8>
+__global__ void swa_unpack_kv_kernel(
+    const char* __restrict__ cache,
+    const int32_t* __restrict__ block_table,
+    half* __restrict__ k_buf,
+    int64_t cache_page_bytes,
+    int64_t cache_row_bytes,
+    int page,
+    int k_min,
+    int num_k) {
+  const int i = blockIdx.x;
+  if (i >= num_k) return;
+  const int lane = threadIdx.x;  // 0..31
+  const int pos = k_min + i;
+  const int block = __ldg(block_table + pos / page);
+  const int off = pos - (pos / page) * page;
+  const char* src = cache + static_cast<int64_t>(block) * cache_page_bytes +
+                    static_cast<int64_t>(off) * cache_row_bytes;
+  half* dst = k_buf + static_cast<int64_t>(i) * kKvADim;
+  if constexpr (IsFp8) {
+    const uint4 codes = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+    const float scale = __ldg(reinterpret_cast<const float*>(src + kKvRank) + (lane >> 3));
+    const uint32_t rope = __ldg(reinterpret_cast<const uint32_t*>(src + kKvRank + 16) + lane);
+    const uint32_t words[] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      *reinterpret_cast<uint2*>(dst + lane * 16 + u * 4) =
+          decode_legacy_fp8x4<true>(words[u], scale);
+    }
+    reinterpret_cast<uint32_t*>(dst + kKvRank)[lane] = rope;
+  } else {
+    auto* dst4 = reinterpret_cast<uint4*>(dst);
+    const auto* src4 = reinterpret_cast<const uint4*>(src);
+    dst4[lane] = __ldg(src4 + lane);
+    dst4[lane + 32] = __ldg(src4 + lane + 32);
+    if (lane < 8) {
+      reinterpret_cast<uint4*>(dst + kKvRank)[lane] =
+          __ldg(reinterpret_cast<const uint4*>(src + 2 * kKvRank) + lane);
+    }
+  }
+}
+
+struct SwaPrefillH16Params {
+  const half* q;        // [rows, 16, 576]
+  const half* k_buf;    // [num_k, 576] contiguous FP16
+  const float* sinks;   // [16]
+  half* out;            // [rows, 16, 512]
+  int64_t q_row_stride, q_head_stride;
+  int prefix, k_min, window;
+  float scale;
+};
+
+template <int Mode>
+__global__ void __launch_bounds__(256, 2)
+hy4_swa_prefill_h16(const SwaPrefillH16Params p) {
+  constexpr bool PromotePvStep = Mode & kPrefillPromotePvStep;
+  constexpr int Tile = 16;
+  constexpr int KeyStride = kKvADim + 16;
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int frag = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const int q_pos = p.prefix + row;
+  const int win_start = max(0, q_pos - p.window + 1);
+  const int q_k0 = win_start - p.k_min;
+  const int length = q_pos + 1 - win_start;
+
+  __shared__ __align__(16) half keys[Tile][KeyStride];
+  __shared__ volatile float scores[2][4][8][Tile];
+  __shared__ volatile float rope_scores[2][4][8][Tile];
+  __shared__ __align__(16) half probs[16][Tile];
+  __shared__ float rescale[16];
+  __shared__ float inv_denominator[16];
+
+  const int h_all = tid / Tile;  // 0..15 (ALL 256 threads active in softmax!)
+  const int n = tid % Tile;      // 0..15
+  const int hg = h_all >> 3;     // 0 or 1
+  const int h8 = h_all & 7;      // 0..7
+  float maximum = p.sinks[h_all];
+  float total = 1.f;
+
+  const half* query0 = p.q + static_cast<int64_t>(row) * p.q_row_stride +
+                       static_cast<int64_t>(frag) * p.q_head_stride;
+  const half* query1 = p.q + static_cast<int64_t>(row) * p.q_row_stride +
+                       static_cast<int64_t>(8 + frag) * p.q_head_stride;
+  const int pv_col = (warp * 4 + quad) * 8;
+  float values0[2][8] = {};
+  float values1[2][8] = {};
+
+#pragma unroll 1
+  for (int start = 0; start < length; start += Tile) {
+    const int live = min(Tile, length - start);
+#pragma unroll 1
+    for (int j = warp; j < Tile; j += 8) {
+      const half* src = j < live ? (p.k_buf + static_cast<int64_t>(q_k0 + start + j) * kKvADim) : nullptr;
+      auto* dst4 = reinterpret_cast<uint4*>(keys[j]);
+      const auto* src4 = reinterpret_cast<const uint4*>(src);
+      dst4[lane] = src ? __ldg(src4 + lane) : uint4{};
+      dst4[lane + 32] = src ? __ldg(src4 + lane + 32) : uint4{};
+      if (lane < 8) {
+        reinterpret_cast<uint4*>(keys[j] + kKvRank)[lane] =
+            src ? __ldg(reinterpret_cast<const uint4*>(src + kKvRank) + lane) : uint4{};
+      }
+    }
+    __syncthreads();
+
+    const half* key = keys[(warp / 4) * 8 + frag];
+    const int split_dim = (warp % 4 * 4 + quad) * 4;
+    float dots0[8] = {};
+    float dots1[8] = {};
+    __syncwarp();
+#pragma unroll 1
+    for (int offset = 0; offset < kKvRank / 4; offset += 16) {
+      const int d = offset + (warp % 4) * (kKvRank / 4) + quad * 4;
+      const uint2 b = *reinterpret_cast<const uint2*>(key + d);
+      const uint2 a0 = __ldg(reinterpret_cast<const uint2*>(query0 + d));
+      const uint2 a1 = __ldg(reinterpret_cast<const uint2*>(query1 + d));
+      HY4_F7_OUT_MMA(dots0, a0.x, a0.y, b.x, b.y);
+      HY4_F7_OUT_MMA(dots1, a1.x, a1.y, b.x, b.y);
+    }
+    const int rope_dim = kKvRank + split_dim;
+    const uint2 kr = *reinterpret_cast<const uint2*>(key + rope_dim);
+    const uint2 qr0 = __ldg(reinterpret_cast<const uint2*>(query0 + rope_dim));
+    const uint2 qr1 = __ldg(reinterpret_cast<const uint2*>(query1 + rope_dim));
+    float rdot0[8] = {};
+    float rdot1[8] = {};
+    __syncwarp();
+    HY4_F7_OUT_MMA(rdot0, qr0.x, qr0.y, kr.x, kr.y);
+    HY4_F7_OUT_MMA(rdot1, qr1.x, qr1.y, kr.x, kr.y);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float ls0 = dots0[i] + __shfl_xor_sync(0xffffffffu, dots0[i], 4);
+      float rs0 = rdot0[i] + __shfl_xor_sync(0xffffffffu, rdot0[i], 4);
+      ls0 += __shfl_xor_sync(0xffffffffu, ls0, 8);
+      rs0 += __shfl_xor_sync(0xffffffffu, rs0, 8);
+      float ls1 = dots1[i] + __shfl_xor_sync(0xffffffffu, dots1[i], 4);
+      float rs1 = rdot1[i] + __shfl_xor_sync(0xffffffffu, rdot1[i], 4);
+      ls1 += __shfl_xor_sync(0xffffffffu, ls1, 8);
+      rs1 += __shfl_xor_sync(0xffffffffu, rs1, 8);
+      if (quad == 0) {
+        const int hr = out_acc_row(i, lane);
+        const int nc = (warp / 4) * 8 + out_acc_col(i, lane);
+        scores[0][warp % 4][hr][nc] = ls0;
+        rope_scores[0][warp % 4][hr][nc] = rs0;
+        scores[1][warp % 4][hr][nc] = ls1;
+        rope_scores[1][warp % 4][hr][nc] = rs1;
+      }
+    }
+    __syncthreads();
+
+    {
+      const float latent_sum = (scores[hg][0][h8][n] + scores[hg][1][h8][n]) +
+                               (scores[hg][2][h8][n] + scores[hg][3][h8][n]);
+      const float rope_sum = (rope_scores[hg][0][h8][n] + rope_scores[hg][1][h8][n]) +
+                             (rope_scores[hg][2][h8][n] + rope_scores[hg][3][h8][n]);
+      const float score = n < live ? (latent_sum + rope_sum) * p.scale : -INFINITY;
+      float tile_max = score;
+      __syncwarp();
+#pragma unroll
+      for (int offset = Tile / 2; offset > 0; offset /= 2) {
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, offset, Tile));
+      }
+      const float next_max = fmaxf(maximum, tile_max);
+      const float alpha = prefill_exp(maximum - next_max);
+      const float prob = prefill_exp(score - next_max);
+      maximum = next_max;
+      probs[h_all][n] = __float2half_rn(prob);
+      float sum = prob;
+      __syncwarp();
+#pragma unroll
+      for (int offset = Tile / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset, Tile);
+      }
+      total = total * alpha + sum;
+      if (n == 0) rescale[h_all] = alpha;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = out_acc_row(i, lane);
+        values0[part][i] = __fmul_rn(values0[part][i], rescale[r]);
+        values1[part][i] = __fmul_rn(values1[part][i], rescale[8 + r]);
+      }
+    }
+    __syncwarp();
+#pragma unroll 1
+    for (int j = 0; j < Tile; j += 4) {
+      const uint2 a0 = *reinterpret_cast<const uint2*>(&probs[frag][j]);
+      const uint2 a1 = *reinterpret_cast<const uint2*>(&probs[8 + frag][j]);
+#pragma unroll
+      for (int part = 0; part < 2; ++part) {
+        const int d = part * 256 + pv_col + frag;
+        const uint32_t b0 = pack_halves(keys[j][d], keys[j + 1][d]);
+        const uint32_t b1 = pack_halves(keys[j + 2][d], keys[j + 3][d]);
+        if constexpr (PromotePvStep) {
+          float s0[8] = {};
+          HY4_F7_OUT_MMA(s0, a0.x, a0.y, b0, b1);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) values0[part][i] = __fadd_rn(values0[part][i], s0[i]);
+          float s1[8] = {};
+          HY4_F7_OUT_MMA(s1, a1.x, a1.y, b0, b1);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) values1[part][i] = __fadd_rn(values1[part][i], s1[i]);
+        } else {
+          HY4_F7_OUT_MMA(values0[part], a0.x, a0.y, b0, b1);
+          HY4_F7_OUT_MMA(values1[part], a1.x, a1.y, b0, b1);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (n == 0) {
+    inv_denominator[h_all] = __frcp_rn(total);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int part = 0; part < 2; ++part) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = out_acc_row(i, lane);
+      const int col = part * 256 + pv_col + out_acc_col(i, lane);
+      const int64_t idx0 = (static_cast<int64_t>(row) * 16 + r) * kKvRank + col;
+      const int64_t idx1 = (static_cast<int64_t>(row) * 16 + 8 + r) * kKvRank + col;
+      p.out[idx0] = __float2half_rn(values0[part][i] * inv_denominator[r]);
+      p.out[idx1] = __float2half_rn(values1[part][i] * inv_denominator[8 + r]);
+    }
+  }
+}
+
+void swa_prefill_h16_sm70(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& sinks,
+    const torch::Tensor& out,
+    int64_t prefix,
+    int64_t window,
+    double scale,
+    int64_t mode) {
+  const int rows = static_cast<int>(q.size(0));
+  const int heads = static_cast<int>(q.size(1));
+  const bool fp8 = cache.scalar_type() == at::kByte;
+  TORCH_CHECK(heads == 16 && q.scalar_type() == at::kHalf && q.size(2) == kKvADim && q.stride(2) == 1);
+  TORCH_CHECK(fp8 ? cache.size(2) == 656 : (cache.scalar_type() == at::kHalf && cache.size(2) == kKvADim));
+  TORCH_CHECK(cache.stride(2) == 1 && block_table.dim() == 1 && block_table.is_contiguous());
+  TORCH_CHECK(sinks.is_contiguous() && sinks.numel() == 16);
+  TORCH_CHECK(out.is_contiguous() && out.sizes() == at::IntArrayRef({rows, 16, kKvRank}));
+  TORCH_CHECK(mode == 0 || mode == 8, "swa_prefill_h16_sm70 supports mode 0 or 8");
+  if (rows == 0) return;
+  const c10::cuda::CUDAGuard guard(q.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int k_min = static_cast<int>(prefix - window + 1 > 0 ? prefix - window + 1 : 0);
+  const int num_k = static_cast<int>(prefix + rows - k_min);
+  auto k_buf = at::empty({num_k, kKvADim}, q.options().dtype(at::kHalf));
+  const int64_t page_bytes = cache.stride(0) * static_cast<int64_t>(cache.element_size());
+  const int64_t row_bytes = cache.stride(1) * static_cast<int64_t>(cache.element_size());
+  const int page = static_cast<int>(cache.size(1));
+  if (fp8) {
+    swa_unpack_kv_kernel<true><<<num_k, 32, 0, stream>>>(
+        static_cast<const char*>(cache.const_data_ptr()),
+        block_table.const_data_ptr<int32_t>(),
+        reinterpret_cast<half*>(k_buf.mutable_data_ptr<at::Half>()),
+        page_bytes, row_bytes, page, k_min, num_k);
+  } else {
+    swa_unpack_kv_kernel<false><<<num_k, 32, 0, stream>>>(
+        static_cast<const char*>(cache.const_data_ptr()),
+        block_table.const_data_ptr<int32_t>(),
+        reinterpret_cast<half*>(k_buf.mutable_data_ptr<at::Half>()),
+        page_bytes, row_bytes, page, k_min, num_k);
+  }
+  const SwaPrefillH16Params p{
+      reinterpret_cast<const half*>(q.const_data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(k_buf.const_data_ptr<at::Half>()),
+      sinks.const_data_ptr<float>(),
+      reinterpret_cast<half*>(out.mutable_data_ptr<at::Half>()),
+      q.stride(0), q.stride(1),
+      static_cast<int>(prefix), k_min, static_cast<int>(window),
+      static_cast<float>(scale)};
+  if (mode == 8) {
+    hy4_swa_prefill_h16<8><<<rows, 256, 0, stream>>>(p);
+  } else {
+    hy4_swa_prefill_h16<0><<<rows, 256, 0, stream>>>(p);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void swa_prefill_h16_sm70_meta(
+    const torch::Tensor& q, const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, const torch::Tensor&, int64_t, int64_t, double, int64_t) {
+  TORCH_CHECK(q.dim() == 3 && q.size(1) == 16 && q.size(2) == kKvADim);
+}
+
 void paged_prefill_sm70_meta(
     const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& slots,
     const torch::Tensor& counts, const std::optional<torch::Tensor>& sinks,
@@ -1563,12 +1871,1106 @@ void attn_merge_v_gate_sm70_meta(
   TORCH_CHECK(max_splits >= 1 && max_splits <= kMaxSplitsCap);
 }
 
+
+// =============================================================================
+// Prefill-Climb K2: Tiled cuBLAS Tensor-Core SWA Prefill (BQ=128, BK%8==0)
+// Reuses 1-pass swa_unpack_kv_kernel, computes FP32 QK scores with fused scale
+// via cublasGemmEx, runs a single-pass register-resident masked sink softmax,
+// and computes PV via strided cublasGemmEx (lda=576). ~2.6x faster than H=16.
+// =============================================================================
+
+__global__ void swa_masked_sink_softmax_kernel(
+    const float* __restrict__ scores,   // [bq * heads, bk_pad]
+    const float* __restrict__ sinks,    // [heads] (nullable)
+    half* __restrict__ probs,           // [bq * heads, bk_pad]
+    int heads,
+    int p0,
+    int k_lo,
+    int bk_real,
+    int bk_pad,
+    int window) {
+  const int row_id = blockIdx.x;
+  const int r = row_id / heads;
+  const int h = row_id % heads;
+  const int tid = threadIdx.x;  // 0..127
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int q_pos = p0 + r;
+  const int j_lo = max(0, q_pos - window + 1 - k_lo);
+  const int j_hi = min(bk_real, q_pos + 1 - k_lo);
+
+  const float* s_row = scores + static_cast<int64_t>(row_id) * bk_pad;
+  half* p_row = probs + static_cast<int64_t>(row_id) * bk_pad;
+
+  __shared__ volatile float s_reduce[4];
+
+  // Fast path: bk_pad <= 1024 fits completely in 8 registers/thread (single read!)
+  const int n_iter = (bk_pad + 127) >> 7;
+  if (n_iter <= 8) {
+    float vals[8];
+    float local_max = -INFINITY;
+    for (int it = 0; it < n_iter; ++it) {
+      const int j = tid + (it << 7);
+      const float v = (j >= j_lo && j < j_hi) ? s_row[j] : -INFINITY;
+      vals[it] = v;
+      local_max = fmaxf(local_max, v);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    if (lane == 0) s_reduce[warp] = local_max;
+    __syncthreads();
+    float row_max = fmaxf(fmaxf(s_reduce[0], s_reduce[1]), fmaxf(s_reduce[2], s_reduce[3]));
+    const float sink_val = sinks ? sinks[h] : -INFINITY;
+    row_max = fmaxf(row_max, sink_val);
+
+    float local_sum = 0.f;
+    for (int it = 0; it < n_iter; ++it) {
+      const int j = tid + (it << 7);
+      const float e = (j >= j_lo && j < j_hi) ? __expf(vals[it] - row_max) : 0.f;
+      vals[it] = e;
+      local_sum += e;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+    }
+    if (lane == 0) s_reduce[warp] = local_sum;
+    __syncthreads();
+    float denom = (s_reduce[0] + s_reduce[1]) + (s_reduce[2] + s_reduce[3]);
+    if (sinks) denom += __expf(sink_val - row_max);
+    const float inv_denom = __frcp_rn(denom);
+
+    for (int it = 0; it < n_iter; ++it) {
+      const int j = tid + (it << 7);
+      if (j < bk_pad) {
+        p_row[j] = __float2half_rn(vals[it] * inv_denom);
+      }
+    }
+    return;
+  }
+
+  // Fallback for bk_pad > 1024 (2-pass)
+  float local_max = -INFINITY;
+  for (int j = tid; j < bk_pad; j += 128) {
+    if (j >= j_lo && j < j_hi) local_max = fmaxf(local_max, s_row[j]);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) s_reduce[warp] = local_max;
+  __syncthreads();
+  float row_max = fmaxf(fmaxf(s_reduce[0], s_reduce[1]), fmaxf(s_reduce[2], s_reduce[3]));
+  const float sink_val = sinks ? sinks[h] : -INFINITY;
+  row_max = fmaxf(row_max, sink_val);
+
+  float local_sum = 0.f;
+  for (int j = tid; j < bk_pad; j += 128) {
+    if (j >= j_lo && j < j_hi) local_sum += __expf(s_row[j] - row_max);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+  }
+  if (lane == 0) s_reduce[warp] = local_sum;
+  __syncthreads();
+  float denom = (s_reduce[0] + s_reduce[1]) + (s_reduce[2] + s_reduce[3]);
+  if (sinks) denom += __expf(sink_val - row_max);
+  const float inv_denom = __frcp_rn(denom);
+
+  for (int j = tid; j < bk_pad; j += 128) {
+    const float e = (j >= j_lo && j < j_hi) ? __expf(s_row[j] - row_max) : 0.f;
+    p_row[j] = __float2half_rn(e * inv_denom);
+  }
+}
+
+void swa_prefill_gemm_sm70(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& sinks,
+    torch::Tensor& out,
+    int64_t prefix,
+    int64_t window,
+    double scale) {
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf && q.is_contiguous());
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == kKvADim);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kHalf && out.is_contiguous());
+  TORCH_CHECK(block_table.is_cuda() && block_table.scalar_type() == torch::kInt32 && block_table.is_contiguous());
+  const bool is_fp8 = cache.scalar_type() == torch::kUInt8;
+  TORCH_CHECK(is_fp8 || cache.scalar_type() == torch::kHalf);
+
+  const int rows = static_cast<int>(q.size(0));
+  const int heads = static_cast<int>(q.size(1));
+  if (rows == 0) return;
+
+  const int k_min = std::max(0, static_cast<int>(prefix - window + 1));
+  const int k_max = static_cast<int>(prefix + rows);
+  const int num_k = k_max - k_min;
+  const int num_k_pad = num_k + 8;  // safety pad for bk_pad % 8 == 0
+
+  const at::cuda::CUDAGuard device_guard(q.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto handle = at::cuda::getCurrentCUDABlasHandle();
+
+  // 1. Unpack unique KV rows ONCE into contiguous FP16 [num_k_pad, 576]
+  auto k_buf = torch::empty({num_k_pad, kKvADim}, q.options());
+  k_buf.narrow(0, num_k, 8).zero_();
+  const int page = static_cast<int>(cache.size(1));
+  const int64_t page_bytes = cache.stride(0) * static_cast<int64_t>(cache.element_size());
+  const int64_t row_bytes = cache.stride(1) * static_cast<int64_t>(cache.element_size());
+  if (is_fp8) {
+    swa_unpack_kv_kernel<true><<<num_k, 32, 0, stream>>>(
+        static_cast<const char*>(cache.data_ptr()),
+        block_table.data_ptr<int32_t>(),
+        reinterpret_cast<half*>(k_buf.data_ptr<at::Half>()),
+        page_bytes, row_bytes, page, k_min, num_k);
+  } else {
+    swa_unpack_kv_kernel<false><<<num_k, 32, 0, stream>>>(
+        static_cast<const char*>(cache.data_ptr()),
+        block_table.data_ptr<int32_t>(),
+        reinterpret_cast<half*>(k_buf.data_ptr<at::Half>()),
+        page_bytes, row_bytes, page, k_min, num_k);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  // 2. Process query blocks of BQ=128 with cuBLAS Tensor-Core QK + fused softmax + PV
+  constexpr int kBQ = 128;
+  const int max_bk_pad = ((std::min(num_k, kBQ + static_cast<int>(window) - 1) + 7) & ~7);
+  auto s_buf = torch::empty({kBQ * heads, max_bk_pad}, q.options().dtype(torch::kFloat32));
+  auto p_buf = torch::empty({kBQ * heads, max_bk_pad}, q.options());
+
+  const float* sinks_ptr = (sinks.has_value() && sinks->defined())
+      ? sinks->contiguous().data_ptr<float>()
+      : nullptr;
+  const half* q_base = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
+  const half* k_base = reinterpret_cast<const half*>(k_buf.data_ptr<at::Half>());
+  half* out_base = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  float* s_ptr = s_buf.data_ptr<float>();
+  half* p_ptr = reinterpret_cast<half*>(p_buf.data_ptr<at::Half>());
+
+  const float alpha_scale = static_cast<float>(scale);
+  const float alpha_one = 1.0f;
+  const float beta_zero = 0.0f;
+
+  for (int b_start = 0; b_start < rows; b_start += kBQ) {
+    const int bq = std::min(kBQ, rows - b_start);
+    const int m_q = bq * heads;
+    const int p0 = static_cast<int>(prefix) + b_start;
+    const int p1 = p0 + bq - 1;
+    const int k_lo = std::max(0, p0 - static_cast<int>(window) + 1);
+    const int k_hi = p1 + 1;
+    const int bk_real = k_hi - k_lo;
+    const int bk_pad = (bk_real + 7) & ~7;
+
+    const half* q_b = q_base + static_cast<int64_t>(b_start) * heads * kKvADim;
+    const half* k_b = k_base + static_cast<int64_t>(k_lo - k_min) * kKvADim;
+    half* out_b = out_base + static_cast<int64_t>(b_start) * heads * kKvRank;
+
+    // QK: S[m_q, bk_pad] = scale * Q[m_q, 576] @ K[bk_pad, 576]^T
+    cublasStatus_t st = cublasGemmEx(
+        handle,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        bk_pad, m_q, kKvADim,
+        &alpha_scale,
+        k_b, CUDA_R_16F, kKvADim,
+        q_b, CUDA_R_16F, kKvADim,
+        &beta_zero,
+        s_ptr, CUDA_R_32F, bk_pad,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasGemmEx QK failed: ", int(st));
+
+    // Masked causal+window sink softmax -> FP16 P[m_q, bk_pad]
+    swa_masked_sink_softmax_kernel<<<m_q, 128, 0, stream>>>(
+        s_ptr, sinks_ptr, p_ptr, heads, p0, k_lo, bk_real, bk_pad, static_cast<int>(window));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // PV: O[m_q, 512] = P[m_q, bk_pad] @ K[bk_pad, :512] (strided lda=576)
+    st = cublasGemmEx(
+        handle,
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        kKvRank, m_q, bk_pad,
+        &alpha_one,
+        k_b, CUDA_R_16F, kKvADim,
+        p_ptr, CUDA_R_16F, bk_pad,
+        &beta_zero,
+        out_b, CUDA_R_16F, kKvRank,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasGemmEx PV failed: ", int(st));
+  }
+}
+
+void swa_prefill_gemm_sm70_meta(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& sinks,
+    torch::Tensor& out,
+    int64_t prefix,
+    int64_t window,
+    double scale) {
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == kKvADim);
+  TORCH_CHECK(out.sizes() == at::IntArrayRef({q.size(0), q.size(1), kKvRank}));
+}
+
+
+// =============================================================================
+// Prefill-Climb K1-v2: Exact Group/Token-Union Tiled cuBLAS DSA Prefill
+// For each block of BQ=64 (or 32) consecutive queries, computes the exact union
+// of their selected logical KV positions into a 64-bit per-token membership
+// bitmask, unpacks the U unique FP8 KV rows ONCE, runs Volta Tensor-Core
+// cublasGemmEx QK + exact bitmask sink softmax + strided cublasGemmEx PV.
+// Any block with U > max_u falls back to hy4_paged_prefill (100% exact).
+// =============================================================================
+
+template <int kBQ>
+__global__ void dsa_union_mark_kernel(
+    const int32_t* __restrict__ logical,  // [rows, width]
+    int64_t logical_stride,
+    int width,
+    int b0,
+    int num_blks,
+    int rows,
+    uint64_t* __restrict__ tok_mask,      // [num_blks, seq_len]
+    int seq_len) {
+  const int blk = blockIdx.y;
+  const int r = blockIdx.x;  // 0..kBQ-1
+  const int row = (b0 + blk) * kBQ + r;
+  if (row >= rows) return;
+  const uint64_t bit = 1ULL << r;
+  const int32_t* lrow = logical + static_cast<int64_t>(row) * logical_stride;
+  uint64_t* mrow = tok_mask + static_cast<int64_t>(blk) * seq_len;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    const int pos = lrow[j];
+    if (pos >= 0 && pos < seq_len) {
+      atomicOr(reinterpret_cast<unsigned long long*>(mrow + pos), bit);
+    }
+  }
+}
+
+__global__ void dsa_union_compact_kernel(
+    const uint64_t* __restrict__ tok_mask,  // [num_blks, seq_len]
+    int seq_len,
+    int max_u,
+    int32_t* __restrict__ union_pos,        // [num_blks, max_u]
+    uint64_t* __restrict__ union_mask,      // [num_blks, max_u]
+    int32_t* __restrict__ u_counts) {       // [num_blks] zero-initialized
+  const int blk = blockIdx.y;
+  const uint64_t* mrow = tok_mask + static_cast<int64_t>(blk) * seq_len;
+  int32_t* prow = union_pos + static_cast<int64_t>(blk) * max_u;
+  uint64_t* krow = union_mask + static_cast<int64_t>(blk) * max_u;
+  int32_t* cnt = u_counts + blk;
+
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  const int lane = threadIdx.x & 31;
+
+  for (int pos = tid; pos < seq_len; pos += stride) {
+    const uint64_t m = mrow[pos];
+    const uint32_t active = __ballot_sync(0xffffffffu, m != 0ULL);
+    if (active) {
+      int base = 0;
+      if (lane == 0) {
+        base = atomicAdd(cnt, __popc(active));
+      }
+      base = __shfl_sync(0xffffffffu, base, 0);
+      if (m != 0ULL) {
+        const int idx = base + __popc(active & ((1u << lane) - 1u));
+        if (idx < max_u) {
+          prow[idx] = pos;
+          krow[idx] = m;
+        }
+      }
+    }
+  }
+}
+
+template <bool IsFp8>
+__global__ void dsa_unpack_union_kv_kernel(
+    const char* __restrict__ cache,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ union_pos,
+    half* __restrict__ k_buf,
+    int64_t cache_page_bytes,
+    int64_t cache_row_bytes,
+    int page,
+    int u_len) {
+  const int i = blockIdx.x;
+  if (i >= u_len) return;
+  const int lane = threadIdx.x;  // 0..31
+  const int pos = union_pos[i];
+  const int block = __ldg(block_table + pos / page);
+  const int off = pos - (pos / page) * page;
+  const char* src = cache + static_cast<int64_t>(block) * cache_page_bytes +
+                    static_cast<int64_t>(off) * cache_row_bytes;
+  half* dst = k_buf + static_cast<int64_t>(i) * kKvADim;
+  if constexpr (IsFp8) {
+    const uint4 codes = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+    const float scale = __ldg(reinterpret_cast<const float*>(src + kKvRank) + (lane >> 3));
+    const uint32_t rope = __ldg(reinterpret_cast<const uint32_t*>(src + kKvRank + 16) + lane);
+    const uint32_t words[] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      *reinterpret_cast<uint2*>(dst + lane * 16 + u * 4) =
+          decode_legacy_fp8x4<true>(words[u], scale);
+    }
+    reinterpret_cast<uint32_t*>(dst + kKvRank)[lane] = rope;
+  } else {
+    auto* dst4 = reinterpret_cast<uint4*>(dst);
+    const auto* src4 = reinterpret_cast<const uint4*>(src);
+    dst4[lane] = __ldg(src4 + lane);
+    dst4[lane + 32] = __ldg(src4 + lane + 32);
+    if (lane < 8) {
+      reinterpret_cast<uint4*>(dst + kKvRank)[lane] =
+          __ldg(reinterpret_cast<const uint4*>(src + 2 * kKvRank) + lane);
+    }
+  }
+}
+
+__global__ void dsa_union_softmax_kernel(
+    const half* __restrict__ scores,         // [bq * heads, u_pad] (already scaled!)
+    const uint64_t* __restrict__ union_mask, // [u_len]
+    const float* __restrict__ sinks,         // [heads] (nullable)
+    half* __restrict__ probs,                // [bq * heads, u_pad]
+    int heads,
+    int u_len,
+    int u_pad) {
+  const int row_id = blockIdx.x;
+  const int r = row_id / heads;
+  const int h = row_id % heads;
+  const int tid = threadIdx.x;  // 0..255
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint64_t rbit = 1ULL << r;
+
+  const half* s_row = scores + static_cast<int64_t>(row_id) * u_pad;
+  half* p_row = probs + static_cast<int64_t>(row_id) * u_pad;
+  __shared__ volatile float s_reduce[8];
+
+  // Pass 1: exact max over live selected columns + sink
+  float local_max = -INFINITY;
+  for (int j = tid; j < u_len; j += 256) {
+    if (union_mask[j] & rbit) {
+      local_max = fmaxf(local_max, __half2float(s_row[j]));
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) s_reduce[warp] = local_max;
+  __syncthreads();
+  float row_max = fmaxf(
+      fmaxf(fmaxf(s_reduce[0], s_reduce[1]), fmaxf(s_reduce[2], s_reduce[3])),
+      fmaxf(fmaxf(s_reduce[4], s_reduce[5]), fmaxf(s_reduce[6], s_reduce[7])));
+  const float sink_val = sinks ? sinks[h] : -INFINITY;
+  row_max = fmaxf(row_max, sink_val);
+
+  // Pass 2: exp + sum (s_row is L1/L2 hot!)
+  float local_sum = 0.f;
+  for (int j = tid; j < u_len; j += 256) {
+    if (union_mask[j] & rbit) {
+      local_sum += __expf(__half2float(s_row[j]) - row_max);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+  }
+  if (lane == 0) s_reduce[warp] = local_sum;
+  __syncthreads();
+  float denom = ((s_reduce[0] + s_reduce[1]) + (s_reduce[2] + s_reduce[3])) +
+                ((s_reduce[4] + s_reduce[5]) + (s_reduce[6] + s_reduce[7]));
+  if (sinks) denom += __expf(sink_val - row_max);
+  const float inv_denom = __frcp_rn(denom);
+
+  // Pass 3: write normalized FP16 probs (0.0h for masked and padding cols)
+  for (int j = tid; j < u_pad; j += 256) {
+    float p = 0.f;
+    if (j < u_len && (union_mask[j] & rbit)) {
+      p = __expf(__half2float(s_row[j]) - row_max) * inv_denom;
+    }
+    p_row[j] = __float2half_rn(p);
+  }
+}
+
+__global__ void dsa_map_fallback_slots_kernel(
+    const int32_t* __restrict__ logical,  // [bq, width]
+    int64_t logical_stride,
+    const int32_t* __restrict__ block_table,
+    int page,
+    int bq,
+    int width,
+    int32_t* __restrict__ phys_slots,     // [bq, width]
+    int32_t* __restrict__ counts) {       // [bq]
+  const int r = blockIdx.x;
+  if (r >= bq) return;
+  const int tid = threadIdx.x;
+  const int32_t* lrow = logical + static_cast<int64_t>(r) * logical_stride;
+  int32_t* prow = phys_slots + static_cast<int64_t>(r) * width;
+  int local_cnt = 0;
+  for (int j = tid; j < width; j += blockDim.x) {
+    const int pos = lrow[j];
+    if (pos >= 0) {
+      const int blk = block_table[pos / page];
+      prow[j] = blk * page + (pos - (pos / page) * page);
+      local_cnt++;
+    } else {
+      prow[j] = -1;
+    }
+  }
+  __shared__ int s_cnt[8];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_cnt += __shfl_xor_sync(0xffffffffu, local_cnt, off);
+  }
+  if (lane == 0) s_cnt[warp] = local_cnt;
+  __syncthreads();
+  if (tid == 0) {
+    counts[r] = (s_cnt[0] + s_cnt[1]) + (s_cnt[2] + s_cnt[3]) +
+                (s_cnt[4] + s_cnt[5]) + (s_cnt[6] + s_cnt[7]);
+  }
+}
+
+std::tuple<int64_t, int64_t, int64_t> dsa_prefill_union_sm70(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& logical,
+    const std::optional<torch::Tensor>& sinks,
+    torch::Tensor& out,
+    int64_t seq_len,
+    double scale,
+    int64_t bq_tile,
+    int64_t max_u,
+    int64_t fallback_mode) {
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == torch::kHalf && q.is_contiguous());
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == kKvADim);
+  TORCH_CHECK(logical.is_cuda() && logical.scalar_type() == torch::kInt32);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kHalf && out.is_contiguous());
+  TORCH_CHECK(bq_tile == 32 || bq_tile == 64);
+  const bool is_fp8 = cache.scalar_type() == torch::kUInt8;
+  TORCH_CHECK(is_fp8 || cache.scalar_type() == torch::kHalf);
+
+  const int rows = static_cast<int>(q.size(0));
+  const int heads = static_cast<int>(q.size(1));
+  const int width = static_cast<int>(logical.size(1));
+  if (rows == 0) return {0, 0, 0};
+
+  const int kBQ = static_cast<int>(bq_tile);
+  const int kMaxU = static_cast<int>((max_u + 7) & ~7);
+  const int total_blks = (rows + kBQ - 1) / kBQ;
+  const int batch_blks = std::min(16, total_blks);
+  const int slen = static_cast<int>(seq_len);
+
+  const at::cuda::CUDAGuard device_guard(q.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto handle = at::cuda::getCurrentCUDABlasHandle();
+
+  // Reusable batch scratch
+  auto tok_mask = torch::empty({batch_blks, slen}, q.options().dtype(torch::kInt64));
+  auto union_pos = torch::empty({batch_blks, kMaxU}, q.options().dtype(torch::kInt32));
+  auto union_mask = torch::empty({batch_blks, kMaxU}, q.options().dtype(torch::kInt64));
+  auto u_counts = torch::empty({batch_blks}, q.options().dtype(torch::kInt32));
+  auto u_counts_cpu = torch::empty({batch_blks}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+
+  auto k_buf = torch::empty({kMaxU + 8, kKvADim}, q.options());
+  auto s_buf = torch::empty({kBQ * heads, kMaxU}, q.options());
+  auto p_buf = torch::empty({kBQ * heads, kMaxU}, q.options());
+  torch::Tensor fb_slots, fb_counts;
+
+  const int page = static_cast<int>(cache.size(1));
+  const int64_t page_bytes = cache.stride(0) * static_cast<int64_t>(cache.element_size());
+  const int64_t row_bytes = cache.stride(1) * static_cast<int64_t>(cache.element_size());
+  const float* sinks_ptr = (sinks.has_value() && sinks->defined())
+      ? sinks->contiguous().data_ptr<float>()
+      : nullptr;
+
+  const half* q_base = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
+  half* k_base = reinterpret_cast<half*>(k_buf.data_ptr<at::Half>());
+  half* s_ptr = reinterpret_cast<half*>(s_buf.data_ptr<at::Half>());
+  half* p_ptr = reinterpret_cast<half*>(p_buf.data_ptr<at::Half>());
+  half* out_base = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+
+  const float alpha_scale = static_cast<float>(scale);
+  const float alpha_one = 1.0f;
+  const float beta_zero = 0.0f;
+
+  int64_t hit_blks = 0, fb_blks = 0, sum_u = 0;
+
+  for (int b0 = 0; b0 < total_blks; b0 += batch_blks) {
+    const int nb = std::min(batch_blks, total_blks - b0);
+    C10_CUDA_CHECK(cudaMemsetAsync(
+        tok_mask.data_ptr(), 0, static_cast<size_t>(nb) * slen * sizeof(uint64_t), stream));
+    C10_CUDA_CHECK(cudaMemsetAsync(
+        u_counts.data_ptr(), 0, static_cast<size_t>(nb) * sizeof(int32_t), stream));
+
+    if (kBQ == 64) {
+      dsa_union_mark_kernel<64><<<dim3(64, nb), 256, 0, stream>>>(
+          logical.data_ptr<int32_t>(), logical.stride(0), width,
+          b0, nb, rows,
+          reinterpret_cast<uint64_t*>(tok_mask.data_ptr()), slen);
+    } else {
+      dsa_union_mark_kernel<32><<<dim3(32, nb), 256, 0, stream>>>(
+          logical.data_ptr<int32_t>(), logical.stride(0), width,
+          b0, nb, rows,
+          reinterpret_cast<uint64_t*>(tok_mask.data_ptr()), slen);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const int compact_blocks = std::min(64, (slen + 255) / 256);
+    dsa_union_compact_kernel<<<dim3(compact_blocks, nb), 256, 0, stream>>>(
+        reinterpret_cast<const uint64_t*>(tok_mask.data_ptr()),
+        slen, kMaxU,
+        union_pos.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(union_mask.data_ptr()),
+        u_counts.data_ptr<int32_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        u_counts_cpu.data_ptr<int32_t>(), u_counts.data_ptr<int32_t>(),
+        static_cast<size_t>(nb) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const int32_t* h_cnt = u_counts_cpu.data_ptr<int32_t>();
+
+    for (int bi = 0; bi < nb; ++bi) {
+      const int blk = b0 + bi;
+      const int b_start = blk * kBQ;
+      const int bq = std::min(kBQ, rows - b_start);
+      const int u_len = h_cnt[bi];
+      sum_u += u_len;
+
+      if (u_len <= 0) {
+        out.narrow(0, b_start, bq).zero_();
+        continue;
+      }
+
+      if (u_len <= kMaxU) {
+        hit_blks++;
+        const int u_pad = (u_len + 7) & ~7;
+        const int32_t* pos_b = union_pos.data_ptr<int32_t>() + static_cast<int64_t>(bi) * kMaxU;
+        const uint64_t* mask_b = reinterpret_cast<const uint64_t*>(union_mask.data_ptr()) + static_cast<int64_t>(bi) * kMaxU;
+
+        if (is_fp8) {
+          dsa_unpack_union_kv_kernel<true><<<u_len, 32, 0, stream>>>(
+              static_cast<const char*>(cache.data_ptr()),
+              block_table.data_ptr<int32_t>(), pos_b, k_base,
+              page_bytes, row_bytes, page, u_len);
+        } else {
+          dsa_unpack_union_kv_kernel<false><<<u_len, 32, 0, stream>>>(
+              static_cast<const char*>(cache.data_ptr()),
+              block_table.data_ptr<int32_t>(), pos_b, k_base,
+              page_bytes, row_bytes, page, u_len);
+        }
+        if (u_pad > u_len) {
+          C10_CUDA_CHECK(cudaMemsetAsync(
+              k_base + static_cast<int64_t>(u_len) * kKvADim, 0,
+              static_cast<size_t>(u_pad - u_len) * kKvADim * sizeof(half), stream));
+        }
+
+        const int m_q = bq * heads;
+        const half* q_b = q_base + static_cast<int64_t>(b_start) * heads * kKvADim;
+        half* out_b = out_base + static_cast<int64_t>(b_start) * heads * kKvRank;
+
+        // QK: S[m_q, u_pad] (FP16, alpha=scale)
+        cublasStatus_t st = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            u_pad, m_q, kKvADim,
+            &alpha_scale,
+            k_base, CUDA_R_16F, kKvADim,
+            q_b, CUDA_R_16F, kKvADim,
+            &beta_zero,
+            s_ptr, CUDA_R_16F, u_pad,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "DSA union QK failed: ", int(st));
+
+        // Exact bitmask sink softmax -> FP16 P[m_q, u_pad]
+        dsa_union_softmax_kernel<<<m_q, 256, 0, stream>>>(
+            s_ptr, mask_b, sinks_ptr, p_ptr, heads, u_len, u_pad);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        // PV: O[m_q, 512] = P[m_q, u_pad] @ K[u_pad, :512]
+        st = cublasGemmEx(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            kKvRank, m_q, u_pad,
+            &alpha_one,
+            k_base, CUDA_R_16F, kKvADim,
+            p_ptr, CUDA_R_16F, u_pad,
+            &beta_zero,
+            out_b, CUDA_R_16F, kKvRank,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "DSA union PV failed: ", int(st));
+      } else {
+        // Fallback: map logical -> physical slots for this block and call paged_prefill_sm70
+        fb_blks++;
+        if (!fb_slots.defined()) {
+          fb_slots = torch::empty({kBQ, width}, q.options().dtype(torch::kInt32));
+          fb_counts = torch::empty({kBQ}, q.options().dtype(torch::kInt32));
+        }
+        dsa_map_fallback_slots_kernel<<<bq, 256, 0, stream>>>(
+            logical.data_ptr<int32_t>() + static_cast<int64_t>(b_start) * logical.stride(0),
+            logical.stride(0),
+            block_table.data_ptr<int32_t>(), page, bq, width,
+            fb_slots.data_ptr<int32_t>(), fb_counts.data_ptr<int32_t>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        auto q_sub = q.narrow(0, b_start, bq);
+        auto out_sub = out.narrow(0, b_start, bq);
+        auto sl_sub = fb_slots.narrow(0, 0, bq);
+        auto ct_sub = fb_counts.narrow(0, 0, bq);
+        paged_prefill_sm70(q_sub, cache, sl_sub, ct_sub, sinks, out_sub, std::nullopt, scale, fallback_mode);
+      }
+    }
+  }
+  return {hit_blks, fb_blks, sum_u};
+}
+
+std::tuple<int64_t, int64_t, int64_t> dsa_prefill_union_sm70_meta(
+    const torch::Tensor& q,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& logical,
+    const std::optional<torch::Tensor>& sinks,
+    torch::Tensor& out,
+    int64_t seq_len,
+    double scale,
+    int64_t bq_tile,
+    int64_t max_u,
+    int64_t fallback_mode) {
+  return {0, 0, 0};
+}
+
+
+void dsa_map_slots_sm70(
+    const torch::Tensor& logical,
+    const torch::Tensor& block_table,
+    torch::Tensor& phys_slots,
+    torch::Tensor& counts,
+    int64_t page) {
+  const int rows = static_cast<int>(logical.size(0));
+  const int width = static_cast<int>(logical.size(1));
+  if (rows == 0) return;
+  const at::cuda::CUDAGuard device_guard(logical.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  dsa_map_fallback_slots_kernel<<<rows, 256, 0, stream>>>(
+      logical.data_ptr<int32_t>(), logical.stride(0),
+      block_table.data_ptr<int32_t>(), static_cast<int>(page),
+      rows, width,
+      phys_slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+// =========================================================================
+// HY4_PF_Q_FUSE: Zero-copy strided BMM directly into Q[:, :, :R] + fused
+// interleaved FP32-math RoPE into Q[:, :, R:] & K_pe, plus single-pass
+// tail-RoPE for IndexPool (eliminates all Q/K/RoPE torch.cat & torch.stack).
+// =========================================================================
+
+__global__ void rope_write_qk_kernel(
+    const __half* __restrict__ q_pe,
+    int64_t q_pe_s0,
+    int64_t q_pe_s1,
+    const __half* __restrict__ k_pe,
+    int64_t k_pe_s0,
+    const float* __restrict__ cos_ptr,
+    const float* __restrict__ sin_ptr,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    int H,
+    int R,
+    int ROPE) {
+  int row = blockIdx.x;
+  int head = blockIdx.y;
+  int pair = threadIdx.x;
+  int half_rope = ROPE >> 1;
+  if (pair >= half_rope) return;
+
+  const __half* src = (head == H)
+      ? (k_pe + static_cast<int64_t>(row) * k_pe_s0)
+      : (q_pe + static_cast<int64_t>(row) * q_pe_s0 + static_cast<int64_t>(head) * q_pe_s1);
+  __half* dst = (head == H)
+      ? (k_out + static_cast<int64_t>(row) * ROPE)
+      : (q_out + (static_cast<int64_t>(row) * H + head) * (R + ROPE) + R);
+
+  float c = cos_ptr[static_cast<int64_t>(row) * half_rope + pair];
+  float s = sin_ptr[static_cast<int64_t>(row) * half_rope + pair];
+  float even = __half2float(src[2 * pair]);
+  float odd  = __half2float(src[2 * pair + 1]);
+  float re = __fsub_rn(__fmul_rn(even, c), __fmul_rn(odd, s));
+  float ro = __fadd_rn(__fmul_rn(odd, c), __fmul_rn(even, s));
+  dst[2 * pair]     = __float2half_rn(re);
+  dst[2 * pair + 1] = __float2half_rn(ro);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> bmm_q_rope_sm70(
+    const torch::Tensor& q_nope,
+    const torch::Tensor& w_uk,
+    const torch::Tensor& q_pe,
+    const torch::Tensor& k_pe,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin) {
+  TORCH_CHECK(q_nope.is_cuda() && q_nope.dtype() == torch::kHalf, "q_nope must be CUDA FP16");
+  TORCH_CHECK(w_uk.is_cuda() && w_uk.dtype() == torch::kHalf && w_uk.is_contiguous(), "w_uk must be contiguous CUDA FP16");
+  TORCH_CHECK(q_pe.is_cuda() && q_pe.dtype() == torch::kHalf, "q_pe must be CUDA FP16");
+  TORCH_CHECK(k_pe.is_cuda() && k_pe.dtype() == torch::kHalf, "k_pe must be CUDA FP16");
+  TORCH_CHECK(cos.is_cuda() && cos.dtype() == torch::kFloat, "cos must be CUDA FP32");
+  TORCH_CHECK(sin.is_cuda() && sin.dtype() == torch::kFloat, "sin must be CUDA FP32");
+  TORCH_CHECK(q_nope.dim() == 3 && q_nope.stride(2) == 1, "q_nope must be [M, H, K] with unit last stride");
+  TORCH_CHECK(q_pe.dim() == 3 && q_pe.stride(2) == 1, "q_pe must be [M, H, ROPE] with unit last stride");
+  TORCH_CHECK(k_pe.dim() == 2 && k_pe.stride(1) == 1, "k_pe must be [M, ROPE] with unit last stride");
+
+  const int64_t M = q_nope.size(0);
+  const int64_t H = q_nope.size(1);
+  const int64_t K = q_nope.size(2);
+  const int64_t R = w_uk.size(1);
+  const int64_t ROPE = q_pe.size(2);
+  TORCH_CHECK(w_uk.size(0) == H && w_uk.size(2) == K, "w_uk shape mismatch");
+  TORCH_CHECK(ROPE % 2 == 0 && ROPE <= 512, "ROPE must be even and <= 512");
+
+  const at::cuda::CUDAGuard guard(q_nope.device());
+  auto q_out = at::empty({M, H, R + ROPE}, q_nope.options());
+  auto k_out = at::empty({M, ROPE}, k_pe.options());
+  if (M == 0) {
+    return std::make_tuple(q_out, k_out);
+  }
+
+  cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+  float alpha = 1.0f;
+  float beta = 0.0f;
+  // Column-major: C_h[R, M] = op(A_h)[R, K] * op(B_h)[K, M]
+  // A_h = w_uk[h] row-major [R, K] -> col-major [K, R], OP_T -> [R, K]
+  // B_h = q_nope[:, h, :] row-major [M, K] -> col-major [K, M] with ldb=q_nope.stride(0), strideB=q_nope.stride(1)
+  // C_h = q_out[:, h, :R] row-major [M, R] -> col-major [R, M] with ldc=H*(R+ROPE), strideC=R+ROPE
+  cublasStatus_t st = cublasGemmStridedBatchedEx(
+      handle,
+      CUBLAS_OP_T,
+      CUBLAS_OP_N,
+      static_cast<int>(R),
+      static_cast<int>(M),
+      static_cast<int>(K),
+      &alpha,
+      reinterpret_cast<const __half*>(w_uk.data_ptr<at::Half>()),
+      CUDA_R_16F,
+      static_cast<int>(K),
+      static_cast<long long>(R * K),
+      reinterpret_cast<const __half*>(q_nope.data_ptr<at::Half>()),
+      CUDA_R_16F,
+      static_cast<int>(q_nope.stride(0)),
+      static_cast<long long>(q_nope.stride(1)),
+      &beta,
+      reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
+      CUDA_R_16F,
+      static_cast<int>(H * (R + ROPE)),
+      static_cast<long long>(R + ROPE),
+      static_cast<int>(H),
+      CUDA_R_32F,
+      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "bmm_q_rope_sm70 cublasGemmStridedBatchedEx failed: ", int(st));
+
+  auto cos_c = cos.contiguous();
+  auto sin_c = sin.contiguous();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(H + 1));
+  int threads = static_cast<int>(ROPE / 2);
+  rope_write_qk_kernel<<<grid, threads, 0, stream>>>(
+      reinterpret_cast<const __half*>(q_pe.data_ptr<at::Half>()),
+      q_pe.stride(0),
+      q_pe.stride(1),
+      reinterpret_cast<const __half*>(k_pe.data_ptr<at::Half>()),
+      k_pe.stride(0),
+      cos_c.data_ptr<float>(),
+      sin_c.data_ptr<float>(),
+      reinterpret_cast<__half*>(q_out.data_ptr<at::Half>()),
+      reinterpret_cast<__half*>(k_out.data_ptr<at::Half>()),
+      static_cast<int>(H),
+      static_cast<int>(R),
+      static_cast<int>(ROPE));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return std::make_tuple(q_out, k_out);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> bmm_q_rope_sm70_meta(
+    const torch::Tensor& q_nope,
+    const torch::Tensor& w_uk,
+    const torch::Tensor& q_pe,
+    const torch::Tensor& k_pe,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin) {
+  return std::make_tuple(
+      at::empty({q_nope.size(0), q_nope.size(1), w_uk.size(1) + q_pe.size(2)}, q_nope.options()),
+      at::empty({k_pe.size(0), k_pe.size(1)}, k_pe.options()));
+}
+
+__global__ void rope_tail_kernel(
+    const __half* __restrict__ x,
+    int64_t x_s0,
+    int64_t x_s1,
+    const float* __restrict__ cos_ptr,
+    const float* __restrict__ sin_ptr,
+    __half* __restrict__ out,
+    int H,
+    int D,
+    int nope_dim,
+    int rope_dim) {
+  int row = blockIdx.x;
+  int head = blockIdx.y;
+  const __half* src = x + static_cast<int64_t>(row) * x_s0 + static_cast<int64_t>(head) * x_s1;
+  __half* dst = out + (static_cast<int64_t>(row) * H + head) * D;
+  int half_d = D >> 1;
+  int half_nope = nope_dim >> 1;
+  int half_rope = rope_dim >> 1;
+
+  for (int p = threadIdx.x; p < half_d; p += blockDim.x) {
+    if (p < half_nope) {
+      dst[2 * p]     = src[2 * p];
+      dst[2 * p + 1] = src[2 * p + 1];
+    } else {
+      int rp = p - half_nope;
+      float c = cos_ptr[static_cast<int64_t>(row) * half_rope + rp];
+      float s = sin_ptr[static_cast<int64_t>(row) * half_rope + rp];
+      float even = __half2float(src[2 * p]);
+      float odd  = __half2float(src[2 * p + 1]);
+      float re = __fsub_rn(__fmul_rn(even, c), __fmul_rn(odd, s));
+      float ro = __fadd_rn(__fmul_rn(odd, c), __fmul_rn(even, s));
+      dst[2 * p]     = __float2half_rn(re);
+      dst[2 * p + 1] = __float2half_rn(ro);
+    }
+  }
+}
+
+torch::Tensor rope_tail_sm70(
+    const torch::Tensor& x,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin,
+    int64_t rope_dim) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf, "x must be CUDA FP16");
+  TORCH_CHECK(x.dim() == 2 || x.dim() == 3, "x must be 2D or 3D");
+  TORCH_CHECK(x.stride(-1) == 1, "x must have unit last stride");
+  const int64_t M = x.size(0);
+  const int64_t H = (x.dim() == 3) ? x.size(1) : 1;
+  const int64_t D = x.size(-1);
+  const int64_t nope_dim = D - rope_dim;
+  TORCH_CHECK(nope_dim >= 0 && (D % 2 == 0) && (rope_dim % 2 == 0), "D and rope_dim must be even with rope_dim <= D");
+
+  const at::cuda::CUDAGuard guard(x.device());
+  auto out = at::empty(x.sizes(), x.options());
+  if (M == 0) return out;
+
+  auto cos_c = cos.reshape({M, rope_dim / 2}).contiguous();
+  auto sin_c = sin.reshape({M, rope_dim / 2}).contiguous();
+  int64_t s0 = x.stride(0);
+  int64_t s1 = (x.dim() == 3) ? x.stride(1) : 0;
+  int threads = static_cast<int>(std::min<int64_t>(256, std::max<int64_t>(32, ((D / 2) + 31) & ~31)));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(M), static_cast<unsigned>(H));
+  rope_tail_kernel<<<grid, threads, 0, stream>>>(
+      reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+      s0, s1,
+      cos_c.data_ptr<float>(),
+      sin_c.data_ptr<float>(),
+      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+      static_cast<int>(H),
+      static_cast<int>(D),
+      static_cast<int>(nope_dim),
+      static_cast<int>(rope_dim));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor rope_tail_sm70_meta(
+    const torch::Tensor& x,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin,
+    int64_t rope_dim) {
+  return at::empty(x.sizes(), x.options());
+}
+
+
+// =========================================================================
+// HY4_DCP_FUSED_MERGE: Fused CUDA pack + unpack/combine/sink/fp16 for
+// DCP all-to-all LSE reduction (replaces 8 kernels/layer with 2 kernels).
+// =========================================================================
+
+__global__ void dcp_a2a_pack_kernel(
+    const float* __restrict__ latent,
+    int64_t lat_s0, int64_t lat_s1,
+    const float* __restrict__ lse,
+    int64_t lse_s0,
+    float* __restrict__ send_buf,
+    int N, int B, int H_per_rank, int D) {
+  int b = blockIdx.x;
+  int lh = blockIdx.y;
+  int r = blockIdx.z;
+  int src_h = r * H_per_rank + lh;
+  const float* src = latent + static_cast<int64_t>(b) * lat_s0 + static_cast<int64_t>(src_h) * lat_s1;
+  float* dst = send_buf + (((static_cast<int64_t>(r) * B + b) * H_per_rank + lh) * (D + 1));
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+    dst[d] = src[d];
+  }
+  if (threadIdx.x == 0) {
+    dst[D] = lse[static_cast<int64_t>(b) * lse_s0 + src_h];
+  }
+}
+
+void dcp_a2a_pack_sm70(
+    const torch::Tensor& latent,
+    const torch::Tensor& lse,
+    torch::Tensor& send_buf) {
+  TORCH_CHECK(latent.is_cuda() && latent.dtype() == torch::kFloat && latent.dim() == 3 && latent.stride(2) == 1);
+  TORCH_CHECK(lse.is_cuda() && lse.dtype() == torch::kFloat && lse.dim() == 2 && lse.stride(1) == 1);
+  TORCH_CHECK(send_buf.is_cuda() && send_buf.dtype() == torch::kFloat && send_buf.dim() == 4 && send_buf.is_contiguous());
+  const int N = static_cast<int>(send_buf.size(0));
+  const int B = static_cast<int>(send_buf.size(1));
+  const int H_per_rank = static_cast<int>(send_buf.size(2));
+  const int D = static_cast<int>(latent.size(2));
+  TORCH_CHECK(latent.size(0) == B && latent.size(1) == N * H_per_rank && send_buf.size(3) == D + 1);
+  if (B == 0) return;
+  const at::cuda::CUDAGuard guard(latent.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(B), static_cast<unsigned>(H_per_rank), static_cast<unsigned>(N));
+  dcp_a2a_pack_kernel<<<grid, 256, 0, stream>>>(
+      latent.data_ptr<float>(), latent.stride(0), latent.stride(1),
+      lse.data_ptr<float>(), lse.stride(0),
+      send_buf.data_ptr<float>(),
+      N, B, H_per_rank, D);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dcp_a2a_pack_sm70_meta(const torch::Tensor&, const torch::Tensor&, torch::Tensor&) {}
+
+__device__ __forceinline__ float sanitize_lse(float v) {
+  return (isnan(v) || isinf(v) && v > 0.0f) ? -INFINITY : v;
+}
+
+__global__ void dcp_a2a_combine_sink_kernel(
+    const float* __restrict__ recv_buf,
+    const float* __restrict__ sink_f32,
+    const __half* __restrict__ sink_f16,
+    __half* __restrict__ out_fp16,
+    int N, int B, int H_per_rank, int D) {
+  int b = blockIdx.x;
+  int h = blockIdx.y;
+  int stride_r = B * H_per_rank * (D + 1);
+  int base_bh = (b * H_per_rank + h) * (D + 1);
+
+  float sink = (sink_f32 != nullptr) ? sink_f32[h] : __half2float(sink_f16[h]);
+  float m = sink;
+  for (int r = 0; r < N; ++r) {
+    float lv = sanitize_lse(recv_buf[static_cast<int64_t>(r) * stride_r + base_bh + D]);
+    m = fmaxf(m, lv);
+  }
+  if (!isfinite(m)) {
+    __half* dst = out_fp16 + (static_cast<int64_t>(b) * H_per_rank + h) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      dst[d] = __float2half_rn(0.0f);
+    }
+    return;
+  }
+
+  float denom = expf(sink - m);
+  for (int r = 0; r < N; ++r) {
+    float lv = sanitize_lse(recv_buf[static_cast<int64_t>(r) * stride_r + base_bh + D]);
+    if (isfinite(lv)) {
+      denom += expf(lv - m);
+    }
+  }
+  float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+  // Fast path for N == 2 (standard 1M DCP=2)
+  __half* dst = out_fp16 + (static_cast<int64_t>(b) * H_per_rank + h) * D;
+  if (N == 2) {
+    float l0 = sanitize_lse(recv_buf[base_bh + D]);
+    float l1 = sanitize_lse(recv_buf[stride_r + base_bh + D]);
+    float s0 = isfinite(l0) ? (expf(l0 - m) * inv_denom) : 0.0f;
+    float s1 = isfinite(l1) ? (expf(l1 - m) * inv_denom) : 0.0f;
+    const float* p0 = recv_buf + base_bh;
+    const float* p1 = recv_buf + stride_r + base_bh;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      dst[d] = __float2half_rn(p0[d] * s0 + p1[d] * s1);
+    }
+  } else {
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+      float acc = 0.0f;
+      for (int r = 0; r < N; ++r) {
+        float lv = sanitize_lse(recv_buf[static_cast<int64_t>(r) * stride_r + base_bh + D]);
+        if (isfinite(lv)) {
+          acc += recv_buf[static_cast<int64_t>(r) * stride_r + base_bh + d] * (expf(lv - m) * inv_denom);
+        }
+      }
+      dst[d] = __float2half_rn(acc);
+    }
+  }
+}
+
+torch::Tensor dcp_a2a_combine_sink_sm70(
+    const torch::Tensor& recv_buf,
+    const torch::Tensor& attn_sink) {
+  TORCH_CHECK(recv_buf.is_cuda() && recv_buf.dtype() == torch::kFloat && recv_buf.dim() == 4 && recv_buf.is_contiguous());
+  TORCH_CHECK(attn_sink.is_cuda() && (attn_sink.dtype() == torch::kFloat || attn_sink.dtype() == torch::kHalf));
+  const int N = static_cast<int>(recv_buf.size(0));
+  const int B = static_cast<int>(recv_buf.size(1));
+  const int H_per_rank = static_cast<int>(recv_buf.size(2));
+  const int D = static_cast<int>(recv_buf.size(3) - 1);
+  const at::cuda::CUDAGuard guard(recv_buf.device());
+  auto out = at::empty({B, H_per_rank, D}, recv_buf.options().dtype(torch::kHalf));
+  if (B == 0) return out;
+  auto sink_c = attn_sink.contiguous();
+  const float* s_f32 = (sink_c.dtype() == torch::kFloat) ? sink_c.data_ptr<float>() : nullptr;
+  const __half* s_f16 = (sink_c.dtype() == torch::kHalf) ? reinterpret_cast<const __half*>(sink_c.data_ptr<at::Half>()) : nullptr;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(B), static_cast<unsigned>(H_per_rank));
+  dcp_a2a_combine_sink_kernel<<<grid, 256, 0, stream>>>(
+      recv_buf.data_ptr<float>(), s_f32, s_f16,
+      reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+      N, B, H_per_rank, D);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor dcp_a2a_combine_sink_sm70_meta(
+    const torch::Tensor& recv_buf,
+    const torch::Tensor&) {
+  return at::empty({recv_buf.size(1), recv_buf.size(2), recv_buf.size(3) - 1},
+                   recv_buf.options().dtype(torch::kHalf));
+}
+
+void dsa_map_slots_sm70_meta(
+    const torch::Tensor& logical,
+    const torch::Tensor& block_table,
+    torch::Tensor& phys_slots,
+    torch::Tensor& counts,
+    int64_t page) {}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hy4_f7_attn, m) {
   m.def(
       "paged_prefill_sm70(Tensor q, Tensor cache, Tensor slots, Tensor counts, "
       "Tensor? sinks, Tensor(a!) out, Tensor(b!)? lse, float scale, int mode=0) -> ()");
+  m.def(
+      "swa_prefill_h16_sm70(Tensor q, Tensor cache, Tensor block_table, "
+      "Tensor sinks, Tensor(a!) out, int prefix, int window, float scale, int mode=8) -> ()");
+  m.def(
+      "swa_prefill_gemm_sm70(Tensor q, Tensor cache, Tensor block_table, "
+      "Tensor? sinks, Tensor(a!) out, int prefix, int window, float scale) -> ()");
+  m.def(
+      "dsa_prefill_union_sm70(Tensor q, Tensor cache, Tensor block_table, "
+      "Tensor logical, Tensor? sinks, Tensor(a!) out, int seq_len, float scale, "
+      "int bq_tile=64, int max_u=6144, int fallback_mode=8) -> (int, int, int)");
+  m.def("dsa_map_slots_sm70(Tensor logical, Tensor block_table, Tensor(a!) phys_slots, Tensor(b!) counts, int page) -> ()");
+  m.def("bmm_q_rope_sm70(Tensor q_nope, Tensor w_uk, Tensor q_pe, Tensor k_pe, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
+  m.def("rope_tail_sm70(Tensor x, Tensor cos, Tensor sin, int rope_dim) -> Tensor");
+  m.def("dcp_a2a_pack_sm70(Tensor latent, Tensor lse, Tensor(a!) send_buf) -> ()");
+  m.def("dcp_a2a_combine_sink_sm70(Tensor recv_buf, Tensor attn_sink) -> Tensor");
   m.def(
       "attn_splitk_sm70("
       "Tensor q, Tensor kv_cache, Tensor? draft_kv, Tensor indices, Tensor counts,"
@@ -1581,12 +2983,28 @@ TORCH_LIBRARY_FRAGMENT(hy4_f7_attn, m) {
 
 TORCH_LIBRARY_IMPL(hy4_f7_attn, CUDA, m) {
   m.impl("paged_prefill_sm70", &paged_prefill_sm70);
+  m.impl("swa_prefill_h16_sm70", &swa_prefill_h16_sm70);
+  m.impl("swa_prefill_gemm_sm70", &swa_prefill_gemm_sm70);
+  m.impl("dsa_prefill_union_sm70", &dsa_prefill_union_sm70);
+  m.impl("dsa_map_slots_sm70", &dsa_map_slots_sm70);
+  m.impl("bmm_q_rope_sm70", &bmm_q_rope_sm70);
+  m.impl("rope_tail_sm70", &rope_tail_sm70);
+  m.impl("dcp_a2a_pack_sm70", &dcp_a2a_pack_sm70);
+  m.impl("dcp_a2a_combine_sink_sm70", &dcp_a2a_combine_sink_sm70);
   m.impl("attn_splitk_sm70", &attn_splitk_sm70);
   m.impl("attn_merge_v_gate_sm70", &attn_merge_v_gate_sm70);
 }
 
 TORCH_LIBRARY_IMPL(hy4_f7_attn, Meta, m) {
   m.impl("paged_prefill_sm70", &paged_prefill_sm70_meta);
+  m.impl("swa_prefill_h16_sm70", &swa_prefill_h16_sm70_meta);
+  m.impl("swa_prefill_gemm_sm70", &swa_prefill_gemm_sm70_meta);
+  m.impl("dsa_prefill_union_sm70", &dsa_prefill_union_sm70_meta);
+  m.impl("dsa_map_slots_sm70", &dsa_map_slots_sm70_meta);
+  m.impl("bmm_q_rope_sm70", &bmm_q_rope_sm70_meta);
+  m.impl("rope_tail_sm70", &rope_tail_sm70_meta);
+  m.impl("dcp_a2a_pack_sm70", &dcp_a2a_pack_sm70_meta);
+  m.impl("dcp_a2a_combine_sink_sm70", &dcp_a2a_combine_sink_sm70_meta);
   m.impl("attn_splitk_sm70", &attn_splitk_sm70_meta);
   m.impl("attn_merge_v_gate_sm70", &attn_merge_v_gate_sm70_meta);
 }

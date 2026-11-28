@@ -8,6 +8,8 @@ from functools import partial
 from math import lcm
 from typing import TYPE_CHECKING, cast
 
+import os
+
 import torch
 from torch import nn
 
@@ -71,7 +73,15 @@ class HYV4FlashMLA(nn.Module):
     """Projections shared by target and read-only DFly attention."""
 
     def __init__(
-        self, config, layer_idx, prefix, quant, post_proj_norm=None, *, allow_w8=False
+        self,
+        config,
+        layer_idx,
+        prefix,
+        quant,
+        post_proj_norm=None,
+        *,
+        allow_w8=False,
+        w8_class: str | None = None,
     ):
         super().__init__()
         # Projection names and TP axes follow vLLM PR #68296. The KV-A and
@@ -87,8 +97,19 @@ class HYV4FlashMLA(nn.Module):
         self._attn4b_swa_tensor = self.is_window_layer and speed_setting(
             "HY4_ATTN4B_SWA_TENSOR"
         )
+        self._attn4b_swa_tensor_max_tokens = (
+            24 if speed_setting("HY4_ATTN4B_SWA_TENSOR_WIDE") else 4
+        )
         self._attn3_w8_merge = speed_setting("HY4_ATTN3_W8_MERGE")
         self._boundary_ar_norm = speed_setting("HY4_BOUNDARY_AR_NORM")
+        self._w8_cuda_unpack = bool(speed_setting("HY4_W8_CUDA_UNPACK"))
+        self._w8_fused_finish = bool(speed_setting("HY4_W8_FUSED_FINISH"))
+        self._pf_q_fuse = False
+        self._dcp_splitk_cuda = bool(speed_setting("HY4_DCP_SPLITK_CUDA"))
+        self._dcp_fused_merge = bool(speed_setting("HY4_DCP_FUSED_MERGE"))
+        if self._dcp_fused_merge:
+            load_hy4_f7_attn_operator("dcp_a2a_pack_sm70")
+            load_hy4_f7_attn_operator("dcp_a2a_combine_sink_sm70")
         attn_prefix = "swa_" if self.is_window_layer else ""
         self.num_heads = getattr(config, f"{attn_prefix}num_attention_heads")
         self.num_local_heads = self.num_heads // get_tensor_model_parallel_world_size()
@@ -144,7 +165,9 @@ class HYV4FlashMLA(nn.Module):
             quant_config=quant,
             prefix=f"{prefix}.o_proj",
         )
-        if not (allow_w8 and w8.enable_linear(self.o_proj, "O_PROJ")):
+        o_class = w8_class or "O_PROJ"
+        attn_class = w8_class or "ATTN"
+        if not (allow_w8 and w8.enable_linear(self.o_proj, o_class)):
             enable_skinny(self.o_proj)
         if allow_w8:
             for projection in (
@@ -153,9 +176,13 @@ class HYV4FlashMLA(nn.Module):
                 self.q_b_proj,
                 self.linear_gate,
             ):
-                w8.enable_linear(projection, "ATTN")
+                w8.enable_linear(projection, attn_class)
             w8.enable_absorbed(
-                self.kv_b_proj, self.num_local_heads, self.qk_nope_head_dim, self.v_head_dim
+                self.kv_b_proj,
+                self.num_local_heads,
+                self.qk_nope_head_dim,
+                self.v_head_dim,
+                weight_class=w8_class,
             )
         self.learnable_sink_param = nn.Parameter(
             torch.empty(self.num_local_heads, dtype=torch.float32),
@@ -204,10 +231,37 @@ class HYV4FlashMLA(nn.Module):
             and positions.ndim == 1
             and 1 <= q.shape[0] <= 32
         )
+        w_uk_t = getattr(self.kv_b_proj, "_hy4_w8_uk", None)
+        if (
+            self._pf_q_fuse
+            and not fuse_positions
+            and q_nope.is_cuda
+            and q_nope.dtype == torch.float16
+            and q_nope.shape[0] > 8
+        ):
+            if w_uk_t is None:
+                kv_b = self.kv_b_proj.weight.view(self.num_local_heads, -1, self.kv_lora_rank)
+                w_uk, w_uv = kv_b.split((self.qk_nope_head_dim, self.v_head_dim), dim=1)
+                w_uk_fp16 = w_uk.transpose(1, 2).contiguous()
+            else:
+                w_uv = self.kv_b_proj._hy4_w8_uv
+                if w_uk_t.dtype == torch.uint8:
+                    w_uk_fp16 = w8.unpack(
+                        w_uk_t,
+                        self.kv_lora_rank,
+                        self.qk_nope_head_dim,
+                        q_nope.dtype,
+                        cuda_unpack=self._w8_cuda_unpack,
+                    )
+                else:
+                    w_uk_fp16 = w_uk_t.contiguous()
+            q, k_pe = torch.ops.hy4_f7_attn.bmm_q_rope_sm70(
+                q_nope, w_uk_fp16, q_pe, k_pe, cos, sin
+            )
+            return q, kv_c, k_pe, q_c, cos, sin, w_uv
         if not fuse_positions:
             q_pe = apply_rotary(q_pe, cos[:, None], sin[:, None])
             k_pe = apply_rotary(k_pe, cos, sin)
-        w_uk_t = getattr(self.kv_b_proj, "_hy4_w8_uk", None)
         if w_uk_t is None:
             kv_b = self.kv_b_proj.weight.view(self.num_local_heads, -1, self.kv_lora_rank)
             w_uk, w_uv = kv_b.split((self.qk_nope_head_dim, self.v_head_dim), dim=1)
@@ -215,8 +269,12 @@ class HYV4FlashMLA(nn.Module):
         else:
             w_uv = self.kv_b_proj._hy4_w8_uv
             latent_q = w8.apply_absorbed(
-                q_nope.transpose(0, 1), w_uk_t, self.kv_lora_rank,
+                q_nope.transpose(0, 1),
+                w_uk_t,
+                self.kv_lora_rank,
                 self.qk_nope_head_dim,
+                cuda_unpack=self._w8_cuda_unpack,
+                fused_finish=self._w8_fused_finish,
             ).transpose(0, 1)
         if fuse_positions:
             q, k_pe = rotate_and_join(q_pe, k_pe, latent_q, cos, sin)
@@ -239,7 +297,12 @@ class HYV4FlashMLA(nn.Module):
         gate_sig: torch.Tensor | None = None,
     ) -> torch.Tensor:
         out = w8.apply_absorbed(
-            latent.transpose(0, 1), w_uv, self.v_head_dim, self.kv_lora_rank
+            latent.transpose(0, 1),
+            w_uv,
+            self.v_head_dim,
+            self.kv_lora_rank,
+            cuda_unpack=self._w8_cuda_unpack,
+            fused_finish=self._w8_fused_finish,
         )
         out = out.transpose(0, 1).reshape(-1, self.num_local_heads * self.v_head_dim)
         if gate_sig is None:
@@ -275,6 +338,42 @@ class HYV4FlashAttention(HYV4FlashMLA):
             load_hy4_f7_attn_operator("paged_prefill_sm70")
         self._pf_attn_fix = (
             speed_setting("HY4_PF_ATTN_FIX", vllm_config) if self._pf_attn_tc else 0
+        )
+        self._pf_swa_h16 = (
+            self._pf_attn_tc
+            and self.is_window_layer
+            and self.num_local_heads == 16
+            and self._pf_attn_fix in (0, 8)
+            and speed_setting("HY4_PF_SWA_H16", vllm_config)
+        )
+        if self._pf_swa_h16:
+            load_hy4_f7_attn_operator("swa_prefill_h16_sm70")
+        self._pf_swa_gemm = (
+            self._pf_swa_h16 and bool(speed_setting("HY4_PF_SWA_GEMM", vllm_config))
+        )
+        if self._pf_swa_gemm:
+            load_hy4_f7_attn_operator("swa_prefill_gemm_sm70")
+            load_hy4_f7_attn_operator("dsa_map_slots_sm70")
+        self._pf_dsa_union = (
+            self._pf_attn_tc
+            and not self.is_window_layer
+            and bool(speed_setting("HY4_PF_DSA_UNION", vllm_config))
+        )
+        if self._pf_dsa_union:
+            load_hy4_f7_attn_operator("dsa_prefill_union_sm70")
+            load_hy4_f7_attn_operator("swa_prefill_gemm_sm70")
+        self._pf_q_fuse = bool(speed_setting("HY4_PF_Q_FUSE", vllm_config))
+        self._dcp_fused_merge = bool(speed_setting("HY4_DCP_FUSED_MERGE", vllm_config))
+        if self._dcp_fused_merge:
+            load_hy4_f7_attn_operator("dcp_a2a_pack_sm70")
+            load_hy4_f7_attn_operator("dcp_a2a_combine_sink_sm70")
+        if self._pf_q_fuse:
+            load_hy4_f7_attn_operator("bmm_q_rope_sm70")
+        self._pf_dsa_bq = int(os.environ.get("HY4_PF_DSA_BQ", "64"))
+        self._pf_dsa_max_u = int(os.environ.get("HY4_PF_DSA_MAX_U", "6144"))
+        self._pf_dsa_log = os.environ.get("HY4_PF_DSA_LOG", "0") == "1"
+        self._dcp_splitk_cuda = bool(
+            speed_setting("HY4_DCP_SPLITK_CUDA", vllm_config)
         )
         self._short_graph_width = (
             getattr(config, "compressed_indexer_group_topk", 0)
@@ -388,6 +487,140 @@ class HYV4FlashAttention(HYV4FlashMLA):
         local_width = self.width // self.dcp_world
         context = get_forward_context()
         graph = context.additional_kwargs.get("hy4_verify_graph")
+        # Fast SWA prefill path: skip window_indices + [tokens, 512] scatter,
+        # cache KV once, unpack unique window KV rows once, and run 16-head tiled SWA.
+        if (
+            self._pf_swa_h16
+            and graph is None
+            and q.is_cuda
+            and not main.decode
+            and self.dcp_group is None
+            and main.spans
+            and (main.verification is None or not main.verification.pending)
+            and not self._capture_dfly
+        ):
+            if not prep_writes_cache:
+                if cache.dtype == torch.uint8:
+                    cache_fp8_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
+                else:
+                    ops.concat_and_cache_mla(
+                        kv_c[:tokens],
+                        k_pe[:tokens],
+                        cache,
+                        slots,
+                        "auto",
+                        self._k_scale,
+                    )
+            out = q.new_empty((tokens, self.num_local_heads, self.kv_lora_rank))
+            for req, (begin, end, prefix, _) in enumerate(main.spans):
+                if self._pf_swa_gemm and (end - begin) >= 64:
+                    torch.ops.hy4_f7_attn.swa_prefill_gemm_sm70(
+                        q[begin:end],
+                        cache,
+                        main.block_table[req],
+                        self.learnable_sink_param,
+                        out[begin:end],
+                        prefix,
+                        self.window,
+                        self.scaling,
+                    )
+                else:
+                    torch.ops.hy4_f7_attn.swa_prefill_h16_sm70(
+                        q[begin:end],
+                        cache,
+                        main.block_table[req],
+                        self.learnable_sink_param,
+                        out[begin:end],
+                        prefix,
+                        self.window,
+                        self.scaling,
+                        self._pf_attn_fix,
+                    )
+            return out, False
+        # Fast DSA prefill path: dense causal prefix via tiled cuBLAS + exact union-slot cuBLAS.
+        if (
+            self._pf_dsa_union
+            and graph is None
+            and q.is_cuda
+            and not main.decode
+            and self.dcp_group is None
+            and main.spans
+            and (main.verification is None or not main.verification.pending)
+            and not self._capture_dfly
+            and self.indexer is not None
+        ):
+            if not prep_writes_cache:
+                if cache.dtype == torch.uint8:
+                    cache_fp8_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
+                else:
+                    ops.concat_and_cache_mla(
+                        kv_c[:tokens],
+                        k_pe[:tokens],
+                        cache,
+                        slots,
+                        "auto",
+                        self._k_scale,
+                    )
+            self.indexer(
+                hidden_states[:tokens],
+                q_c[:tokens],
+                take_tokens(positions, tokens),
+                self.inv_freq,
+                cos[:tokens],
+                sin[:tokens],
+                metadata[self.indexer.k_cache.prefix],
+                metadata[self.indexer.tail_cache.prefix],
+                indices,
+                decode_verification=False,
+            )
+            out = q.new_empty((tokens, self.num_local_heads, self.kv_lora_rank))
+            for req, (begin, end, prefix, length) in enumerate(main.spans):
+                bt = main.block_table[req]
+                full_end = min(end, begin + max(0, self.width - prefix))
+                if full_end > begin:
+                    torch.ops.hy4_f7_attn.swa_prefill_gemm_sm70(
+                        q[begin:full_end],
+                        cache,
+                        bt,
+                        self.learnable_sink_param,
+                        out[begin:full_end],
+                        prefix,
+                        self.width,
+                        self.scaling,
+                    )
+                if full_end < end:
+                    if length <= 8192:
+                        hits, fbs, sum_u = torch.ops.hy4_f7_attn.dsa_prefill_union_sm70(
+                            q[full_end:end],
+                            cache,
+                            bt,
+                            indices[full_end:end],
+                            self.learnable_sink_param,
+                            out[full_end:end],
+                            length,
+                            self.scaling,
+                            self._pf_dsa_bq,
+                            self._pf_dsa_max_u,
+                            self._pf_attn_fix,
+                        )
+                    else:
+                        sub_rows = end - full_end
+                        logical = indices[full_end:end]
+                        phys = torch.empty((sub_rows, logical.shape[1]), dtype=torch.int32, device=q.device)
+                        cnt = torch.empty(sub_rows, dtype=torch.int32, device=q.device)
+                        torch.ops.hy4_f7_attn.dsa_map_slots_sm70(logical, bt, phys, cnt, page)
+                        torch.ops.hy4_f7_attn.paged_prefill_sm70(
+                            q[full_end:end],
+                            cache,
+                            phys,
+                            cnt,
+                            self.learnable_sink_param,
+                            out[full_end:end],
+                            None,
+                            self.scaling,
+                            self._pf_attn_fix,
+                        )
+            return out, False
         if graph is not None:
             counts = self._verification_slots(
                 hidden_states[:tokens],
@@ -431,7 +664,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                 or context.additional_kwargs.get("hy4_dfly")
             )
             if step is not None:
-                step.capture(self.layer_idx, cache, indices, counts)
+                step.capture(self.layer_idx, cache, indices[:, :local_width], counts)
         if self.dcp_group is not None:
             indices = indices[:, :local_width]
             q = self.dcp_group.all_gather(q[:tokens].contiguous(), dim=1)
@@ -514,7 +747,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                     gate_tok,
                     short_splits=short_splits,
                     prmt_fp8=self._attn3_fp8_prmt,
-                    swa_tensor=self._attn4b_swa_tensor and 2 <= tokens <= 4,
+                    swa_tensor=self._attn4b_swa_tensor and 2 <= tokens <= self._attn4b_swa_tensor_max_tokens,
                     narrow_w8=self._attn3_w8_merge,
                     legacy_max_splits=self._decode_workspace_specs[0][0][2],
                 )
@@ -640,6 +873,12 @@ class HYV4FlashAttention(HYV4FlashMLA):
         offsets = torch.arange(1 - width, 1, device=positions.device, dtype=torch.int32)
         lengths = (main.seq_lens[:batch, None] + offsets).flatten()
         slots = main.slot_mapping[:tokens]
+        local_width = self.width // self.dcp_world
+        active_slots = (
+            slots
+            if self.dcp_group is None
+            else metadata[self._swa_prefix].slot_mapping[:tokens]
+        )
         groups = None
         ratio = 1
         if self.indexer is not None:
@@ -656,7 +895,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                 metadata[indexer.k_cache.prefix],
                 metadata[tail_name],
                 lengths,
-                slots,
+                active_slots,
                 graph.layer_tails[tail_name],
                 width,
                 graph.index_workspace,
@@ -665,13 +904,15 @@ class HYV4FlashAttention(HYV4FlashMLA):
         counts = torch.empty_like(lengths)
         decode_slots(
             lengths,
-            slots,
+            active_slots,
             main.block_table,
             groups,
-            indices,
+            indices[:, :local_width],
             counts,
             page,
             ratio,
+            self.dcp_world,
+            self.dcp_rank,
             query_width=width,
         )
         return counts
@@ -726,6 +967,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                     state,
                     acc,
                     lse=row_lse,
+                    use_dcp_splitk_cuda=self._dcp_splitk_cuda,
                 )
             else:
                 output = paged_attention(
@@ -745,13 +987,11 @@ class HYV4FlashAttention(HYV4FlashMLA):
 
     def _merge_dcp(self, latent: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
         assert self.dcp_group is not None
-        out, global_lse = cast(
-            tuple[torch.Tensor, torch.Tensor],
-            dcp_a2a_lse_reduce(
-                latent, lse, self.dcp_group, return_lse=True, is_lse_base_on_e=True
-            ),
+        from .dcp import merge_dcp_sm70
+
+        return merge_dcp_sm70(
+            latent, lse, self.dcp_group, self.learnable_sink_param, fused=self._dcp_fused_merge
         )
-        return apply_attn_sink(out.half(), global_lse, self.learnable_sink_param)
 
     def _profile_dcp(self, q: torch.Tensor) -> None:
         assert self.dcp_group is not None and self.indexer is not None

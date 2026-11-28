@@ -1188,6 +1188,11 @@ if TYPE_CHECKING:
     HY4_W8_MLP: bool = False
     HY4_W8_INDEXER: bool = False
     HY4_W8_UV: bool = False
+    HY4_W8_DFLY: bool = False
+    HY4_W8_FUSED_FINISH: bool = False
+    HY4_W8_CUDA_UNPACK: bool = False
+    HY4_W8_HEAD_TOP1: bool = False
+    HY4_ATTN4B_SWA_TENSOR_WIDE: bool = False
     HY4_W8_SHARED_GROUP_SIZE: int = 128
     HY4_W8_SHARED_SIDECAR: bool = False
     VLLM_HY4_DFLY_HEAD: str = "fp32"
@@ -1215,6 +1220,7 @@ if TYPE_CHECKING:
     HY4_EXPERTS4B_VERIFY: bool = False
     HY4_DREV2_DEFER_DRAFTS: bool = False
     HY4_DCONF2_LATE_WIDTH: bool = False
+    HY4_DFLY_GPU_STAGE: bool = False
     HY4_IDX_TC: bool = False
     HY4_DREV2_WIDE: bool = False
     HY4_DREV2_WIDE_NORM: bool = False
@@ -1232,6 +1238,20 @@ if TYPE_CHECKING:
     HY4_F7_ATTN_PREP: bool = False
     HY4_F7_ATTN_OUT: bool = False
     HY4_PF_ATTN_FIX: int = 0
+    HY4_PF_SWA_H16: bool = False
+    HY4_PF_SWA_GEMM: bool = False
+    HY4_PF_HC_FAST: bool = False
+    HY4_PF_DSA_UNION: bool = False
+    HY4_PF_Q_FUSE: bool = False
+    HY4_PF_ENGRAM_FAST: bool = False
+    HY4_PF_IDX_TC: bool = False
+    HY4_PF_MOE_INDEXED: bool = False
+    HY4_DFLY_HC_BRIDGE: bool = False
+    HY4_DCP_FUSED_MERGE: bool = False
+    HY4_DCP_SWA_FAST: bool = False
+    HY4_DCP_IDX_TC: bool = False
+    HY4_DCP_DFLY: bool = False
+    HY4_DCP_SPLITK_CUDA: bool = False
     HY4_F7_IDX_FUSE: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
@@ -18300,6 +18320,56 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    "HY4_W8_FUSED_FINISH": env_var(
+        lambda: os.environ.get("HY4_W8_FUSED_FINISH", "0") == "1",
+        description="Fuse split-K reduction into the last CTA of Hy4 W8 projections (bit-exact).",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_W8_CUDA_UNPACK": env_var(
+        lambda: os.environ.get("HY4_W8_CUDA_UNPACK", "0") == "1",
+        description="Use 1-pass CUDA w8_unpack_fp16 for bulk prefill and large-batch W8 projections.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_W8_HEAD_TOP1": env_var(
+        lambda: os.environ.get("HY4_W8_HEAD_TOP1", "0") == "1",
+        description="Use fused W8 LM-head local top-1 pair reduction for DFly2 draft picks.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_ATTN4B_SWA_TENSOR_WIDE": env_var(
+        lambda: os.environ.get("HY4_ATTN4B_SWA_TENSOR_WIDE", "0") == "1",
+        description="Widen SWA Tensor Core split-K attention to batches up to 24 (covers DFly verify widths 5-6).",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_W8_DFLY": env_var(
+        lambda: os.environ.get("HY4_W8_DFLY", "0") == "1",
+        description="Pack Hy4 DFly2 drafter dense projections as symmetric grouped int8.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "HY4_W8_SHARED_SIDECAR": env_var(
         lambda: os.environ.get("HY4_W8_SHARED_SIDECAR", "0") == "1",
         description=(
@@ -18342,6 +18412,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 "fast11",
                 "fast13",
                 "fast14",
+                "fast15",
             ],
         ),
         description="Select the Hy4 speed profile.",
@@ -18607,6 +18678,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    "HY4_DFLY_GPU_STAGE": env_var(
+        lambda: bool(int(os.getenv("HY4_DFLY_GPU_STAGE", "0"))),
+        description=(
+            "Stage C1 DFly2 draft inputs directly from GPU rejection-sampler "
+            "output and launch DFly score+pickers before host bookkeeping sync."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "HY4_DCONF2_LATE_WIDTH": env_var(
         lambda: bool(int(os.getenv("HY4_DCONF2_LATE_WIDTH", "0"))),
         description="Hy4 DFly2 confidence gating with deferred drafts at one request: "
@@ -18774,6 +18858,146 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "HY4_F7_ATTN_OUT": env_var(
         lambda: bool(int(os.getenv("HY4_F7_ATTN_OUT", "0"))),
         description="Fuse Hy4-flash SM70 attention split-K cache read, merge, absorbed V, and gate.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_DCP_SWA_FAST": env_var(
+        lambda: bool(int(os.getenv("HY4_DCP_SWA_FAST", "0"))),
+        description="Keep HY4_F7_ATTN_OUT enabled on the 30 unsharded SWA layers when DCP > 1.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_DCP_IDX_TC": env_var(
+        lambda: bool(int(os.getenv("HY4_DCP_IDX_TC", "0"))),
+        description="Use SM70 Tensor Core idx_tc_scores under DCP > 1.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_DCP_SPLITK_CUDA": env_var(
+        lambda: bool(int(os.getenv("HY4_DCP_SPLITK_CUDA", "0"))),
+        description="Use SM70 CUDA attn_splitk_sm70(prmt_fp8) for sharded DCP paged_attention_splitk.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_DCP_DFLY": env_var(
+        lambda: bool(int(os.getenv("HY4_DCP_DFLY", "0"))),
+        description="Enable Hy4 DFly2 speculative decoding under DCP > 1 (1M-context DFly2).",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_DCP_FUSED_MERGE": env_var(
+        lambda: bool(int(os.getenv("HY4_DCP_FUSED_MERGE", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 DCP all-to-all fused pack + combine + sink + FP16",
+        user_visible=False,
+        description="Fuse DCP all-to-all pack and combine+sink+FP16 into 2 CUDA kernels in Hy4 _merge_dcp.",
+    ),
+    "HY4_DFLY_HC_BRIDGE": env_var(
+        lambda: bool(int(os.getenv("HY4_DFLY_HC_BRIDGE", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 DFly2 target verification fused CUDA HC bridge",
+        user_visible=False,
+        description="Allow HY4_F7_HC_BRIDGE (+ HY4_NODES_BRIDGE_RMS + HY4_BRIDGE_SPLIT_BIG_MIX) under DFly2.",
+    ),
+    "HY4_PF_MOE_INDEXED": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_MOE_INDEXED", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 prefill AWQ MoE indexed-A W13 (skips expandInputRows + permuted_input)",
+        user_visible=False,
+        description="Enable indexed-A W13 prefill in SM70 AWQ MoE for Hy4-flash (512E, K=3072, N=768, topk=16, g32).",
+    ),
+    "HY4_PF_IDX_TC": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_IDX_TC", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 prefill IndexPool HMMA scoring + radix select + fused expand_groups",
+        user_visible=False,
+        description="Use SM70 Tensor Core idx_tc.scores + radix idx_tc.select + fused expand_groups in Hy4 prefill.",
+    ),
+    "HY4_PF_ENGRAM_FAST": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_ENGRAM_FAST", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 prefill Engram CPU-gather + packed projection",
+        user_visible=False,
+        description="Use fast host-RAM gather + H2D DMA + packed projection for Hy4 Engram prefill (M >= 128).",
+    ),
+    "HY4_PF_Q_FUSE": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_Q_FUSE", "0"))),
+        category="hy4",
+        declared_default=False,
+        effective_default=False,
+        automatic_conditions="Enabled by VLLM_HY4_PROFILE=fast15 when promoted",
+        acceleration_paths="SM70 Hy4 prefill Q projection and RoPE",
+        user_visible=False,
+        description="Use zero-copy strided BMM directly into Q + fused CUDA RoPE for Hy4 prefill.",
+    ),
+    "HY4_PF_DSA_UNION": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_DSA_UNION", "0"))),
+        description="Use exact BQ-tiled group-union cuBLAS Tensor-Core DSA prefill on SM70.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_PF_HC_FAST": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_HC_FAST", "0"))),
+        description="Use fused SM70 CUDA prefill Hyper-Connections + RMSNorm bridge for M > 24.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_PF_SWA_GEMM": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_SWA_GEMM", "0"))),
+        description="Use tiled cuBLAS Tensor-Core SWA prefill (BQ=128) on SM70.",
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "HY4_PF_SWA_H16": env_var(
+        lambda: bool(int(os.getenv("HY4_PF_SWA_H16", "0"))),
+        description="Use 1-pass KV unpack + 16-head tiled SWA prefill kernel (bit-exact to HY4_PF_ATTN_TC).",
         category="configuration",
         declared_default="False",
         effective_default="False",

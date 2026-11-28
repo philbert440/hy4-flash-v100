@@ -1208,7 +1208,7 @@ class Worker(WorkerBase):
                 # Hy4's capture-time boundary dispatch resolves profile
                 # defaults against the DFly2 model configuration.
                 if (
-                    envs.VLLM_HY4_PROFILE in ("fast11", "fast13", "fast14")
+                    envs.VLLM_HY4_PROFILE in ("fast11", "fast13", "fast14", "fast15")
                     and self.speculative_config is not None
                     and self.speculative_config.method == "dfly"
                 ):

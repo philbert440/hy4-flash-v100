@@ -330,10 +330,17 @@ class KVCacheCoordinator(ABC):
         """
         Free the blocks for the request.
 
-        Args:
-            request_id: The request ID.
+        Free Full-Attention / non-SWA groups before SlidingWindow groups so
+        SWA replay-window blocks sit at the eviction tail of free_block_queue
+        behind the full-attention prefix blocks they guard.
         """
+        deferred = []
         for manager in self.single_type_managers:
+            if getattr(manager, "reuse_window", None) is not None:
+                deferred.append(manager)
+            else:
+                manager.free(request_id)
+        for manager in deferred:
             manager.free(request_id)
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> list[int]:

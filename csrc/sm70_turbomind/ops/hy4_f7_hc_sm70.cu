@@ -431,6 +431,323 @@ Result alloc_bridge_optional_split(
                       magnitude, hc_eps, norm_eps);
 }
 
+
+// =============================================================================
+// Prefill-Climb K3: High-throughput SM70 Prefill Hyper-Connections Bridge
+// Zero-atomic, uint4-vectorized, SMEM-weight-reused Stage 1 + fused mix+RMSNorm Stage 2.
+// Replaces Triton _ihc_post + _ihc_pre_stage1 + _ihc_pre_stage2 + rms_norm for M > 24.
+// =============================================================================
+
+constexpr int kPfSplits = 24;  // 6 chunks per channel * 4 channels = 24 (512 elems/chunk)
+
+template <bool HasPrev>
+__global__ void __launch_bounds__(128, 6)
+hc_prefill_stage1_kernel(
+    const half* __restrict__ residual,       // [M, 4, 3072]
+    half* __restrict__ updated,              // [M, 4, 3072] (may alias residual)
+    const half* __restrict__ previous,       // [M, 3072] (if HasPrev)
+    const float* __restrict__ previous_post, // [M, 4] (if HasPrev)
+    const float* __restrict__ weight,        // [8, 12288]
+    float* __restrict__ partial,             // [M, kPfSplits, 9]
+    int rows) {
+  constexpr int kBM = 64;  // 4 warps * 16 tokens/warp -> 64x weight reuse!
+  const int row_base = blockIdx.x * kBM;
+  const int split = blockIdx.y;  // 0..23
+  const int c = split / 6;       // 0..3
+  const int d_split = (split - c * 6) * 512;
+  const int k_split = c * kHidden + d_split;
+
+  const int tid = threadIdx.x;   // 0..127
+  const int warp = tid >> 5;     // 0..3 (each warp handles distinct tokens!)
+  const int lane = tid & 31;     // 0..31 (each lane handles 8 elems = uint4!)
+
+  // 8 gates * 512 floats = 16 KB SMEM -> 100% resident, loaded ONCE for 64 tokens!
+  __shared__ float w_smem[kGates][512];
+#pragma unroll
+  for (int g = 0; g < kGates; ++g) {
+    const float4 wf = *reinterpret_cast<const float4*>(weight + g * kWidth + k_split + tid * 4);
+    *reinterpret_cast<float4*>(&w_smem[g][tid * 4]) = wf;
+  }
+  __syncthreads();
+
+  const int row_end = min(row_base + kBM, rows);
+  for (int r = row_base + warp; r < row_end; r += 4) {
+    float gp = 0.f;
+    if constexpr (HasPrev) {
+      gp = previous_post[static_cast<int64_t>(r) * kChannels + c];
+    }
+    float acc[kFields] = {};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const int sub_off = sub * 256 + lane * 8;
+      const int64_t res_u4_idx = (static_cast<int64_t>(r) * kWidth + k_split + sub_off) >> 3;
+      const uint4 ru = reinterpret_cast<const uint4*>(residual)[res_u4_idx];
+      const half* rh = reinterpret_cast<const half*>(&ru);
+      float vf[8];
+      if constexpr (HasPrev) {
+        const int64_t prev_u4_idx = (static_cast<int64_t>(r) * kHidden + d_split + sub_off) >> 3;
+        const uint4 pu = reinterpret_cast<const uint4*>(previous)[prev_u4_idx];
+        const half* ph = reinterpret_cast<const half*>(&pu);
+        Half8 out_h;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          // Match Triton enable_fp_fusion=False bit-exactly
+          const float v = __fadd_rn(__fmul_rn(gp, __half2float(ph[i])), __half2float(rh[i]));
+          const half vh = __float2half_rn(v);
+          out_h.data[i] = vh;
+          vf[i] = __half2float(vh);
+        }
+        reinterpret_cast<uint4*>(updated)[res_u4_idx] = *reinterpret_cast<const uint4*>(&out_h);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          vf[i] = __half2float(rh[i]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[0] += vf[i] * vf[i];
+      }
+#pragma unroll
+      for (int g = 0; g < kGates; ++g) {
+        const float4 w0 = *reinterpret_cast<const float4*>(&w_smem[g][sub_off]);
+        const float4 w1 = *reinterpret_cast<const float4*>(&w_smem[g][sub_off + 4]);
+        acc[g + 1] += vf[0] * w0.x + vf[1] * w0.y + vf[2] * w0.z + vf[3] * w0.w +
+                      vf[4] * w1.x + vf[5] * w1.y + vf[6] * w1.z + vf[7] * w1.w;
+      }
+    }
+
+    // Warp reduction only (ZERO __syncthreads(), ZERO atomics!)
+    float* dst = partial + (static_cast<int64_t>(r) * kPfSplits + split) * kFields;
+#pragma unroll
+    for (int f = 0; f < kFields; ++f) {
+      const float s = warp_sum(acc[f]);
+      if (lane == 0) dst[f] = s;
+    }
+  }
+}
+
+template <bool Normalize>
+__global__ void __launch_bounds__(128, 8)
+hc_prefill_stage2_kernel(
+    const half* __restrict__ updated,        // [M, 4, 3072]
+    const float* __restrict__ partial,       // [M, kPfSplits, 9]
+    const float* __restrict__ scale,         // [2]
+    const float* __restrict__ base,          // [8]
+    half* __restrict__ reduced,              // [M, 3072]
+    float* __restrict__ post_out,            // [M, 4]
+    const half* __restrict__ rms_weight,     // [3072] (if Normalize)
+    float magnitude,
+    float hc_eps,
+    float norm_eps,
+    float rms_eps) {
+  constexpr int kVectors = kHidden / 8;  // 384 uint4 vectors
+  constexpr int kParts = kVectors / 128; // 3 parts/thread
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;           // 0..127
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float st_tot[kFields];
+  __shared__ float pre_g[kChannels];
+  __shared__ float warp_var[4];
+  __shared__ float inv_rms_s;
+
+  // Reduce 24 splits for all 9 fields using threads 0..8 (each thread sums 24 floats)
+  if (tid < kFields) {
+    const float* prow = partial + static_cast<int64_t>(row) * kPfSplits * kFields + tid;
+    float s = 0.f;
+#pragma unroll
+    for (int sp = 0; sp < kPfSplits; ++sp) {
+      s += prow[sp * kFields];
+    }
+    st_tot[tid] = s;
+  }
+  __syncthreads();
+
+  if (tid < kGates) {
+    const float rrms = rsqrtf(st_tot[0] / static_cast<float>(kWidth) + norm_eps);
+    const bool is_post = tid >= kChannels;
+    const float g = gate(st_tot[tid + 1], rrms, scale[is_post ? 1 : 0], base[tid]);
+    if (!is_post) {
+      pre_g[tid] = g + hc_eps;
+    } else {
+      post_out[static_cast<int64_t>(row) * kChannels + (tid - kChannels)] =
+          magnitude * g + hc_eps;
+    }
+  }
+  __syncthreads();
+
+  const float g0 = pre_g[0], g1 = pre_g[1], g2 = pre_g[2], g3 = pre_g[3];
+  float mix[kParts][8];
+  float local_var = 0.f;
+  const auto* base_u4 = reinterpret_cast<const uint4*>(updated) +
+                        static_cast<int64_t>(row) * kChannels * kVectors;
+
+#pragma unroll
+  for (int part = 0; part < kParts; ++part) {
+    const int vec = tid + part * 128;
+    const uint4 u0 = base_u4[0 * kVectors + vec];
+    const uint4 u1 = base_u4[1 * kVectors + vec];
+    const uint4 u2 = base_u4[2 * kVectors + vec];
+    const uint4 u3 = base_u4[3 * kVectors + vec];
+    const half* h0 = reinterpret_cast<const half*>(&u0);
+    const half* h1 = reinterpret_cast<const half*>(&u1);
+    const half* h2 = reinterpret_cast<const half*>(&u2);
+    const half* h3 = reinterpret_cast<const half*>(&u3);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float v = g0 * __half2float(h0[i]) + g1 * __half2float(h1[i]) +
+                g2 * __half2float(h2[i]) + g3 * __half2float(h3[i]);
+      if constexpr (Normalize) {
+        const half vh = __float2half_rn(v);
+        const float vf = __half2float(vh);
+        mix[part][i] = vf;
+        local_var += vf * vf;
+      } else {
+        mix[part][i] = v;
+      }
+    }
+  }
+
+  if constexpr (Normalize) {
+    const float wv = warp_sum(local_var);
+    if (lane == 0) warp_var[warp] = wv;
+    __syncthreads();
+    if (tid == 0) {
+      const float tot = (warp_var[0] + warp_var[1]) + (warp_var[2] + warp_var[3]);
+      inv_rms_s = rsqrtf(tot / static_cast<float>(kHidden) + rms_eps);
+    }
+    __syncthreads();
+  }
+
+  const float irms = Normalize ? inv_rms_s : 1.f;
+  auto* dst_u4 = reinterpret_cast<uint4*>(reduced) +
+                 static_cast<int64_t>(row) * kVectors;
+  const auto* rw_u4 = Normalize ? reinterpret_cast<const uint4*>(rms_weight) : nullptr;
+
+#pragma unroll
+  for (int part = 0; part < kParts; ++part) {
+    const int vec = tid + part * 128;
+    Half8 out_h;
+    if constexpr (Normalize) {
+      const uint4 wu = rw_u4[vec];
+      const half* wh = reinterpret_cast<const half*>(&wu);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        out_h.data[i] = __float2half_rn(mix[part][i] * irms * __half2float(wh[i]));
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        out_h.data[i] = __float2half_rn(mix[part][i]);
+      }
+    }
+    dst_u4[vec] = *reinterpret_cast<const uint4*>(&out_h);
+  }
+}
+
+Result prefill_hc_bridge(
+    const at::Tensor& residual,
+    const std::optional<at::Tensor>& previous,
+    const std::optional<at::Tensor>& previous_post,
+    const at::Tensor& weight,
+    const at::Tensor& scale,
+    const at::Tensor& base,
+    double magnitude,
+    double hc_eps,
+    double norm_eps,
+    const std::optional<at::Tensor>& rms_weight,
+    double rms_eps,
+    bool inplace) {
+  TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kHalf && residual.is_contiguous());
+  TORCH_CHECK(residual.dim() == 3 && residual.size(1) == kChannels && residual.size(2) == kHidden);
+  const int rows = static_cast<int>(residual.size(0));
+  const at::cuda::CUDAGuard device_guard(residual.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  const bool has_prev = previous.has_value() && previous->defined();
+  at::Tensor updated = has_prev
+      ? (inplace ? residual : at::empty(residual.sizes(), residual.options()))
+      : residual;
+  auto reduced = at::empty({rows, kHidden}, residual.options());
+  auto post_out = at::empty({rows, kChannels}, residual.options().dtype(at::kFloat));
+  if (rows == 0) return {reduced, post_out, updated};
+
+  auto partial = at::empty({rows, kPfSplits, kFields}, residual.options().dtype(at::kFloat));
+  const dim3 grid1((rows + 63) / 64, kPfSplits);
+  if (has_prev) {
+    hc_prefill_stage1_kernel<true><<<grid1, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(previous->data_ptr<at::Half>()),
+        previous_post->data_ptr<float>(),
+        weight.data_ptr<float>(),
+        partial.data_ptr<float>(),
+        rows);
+  } else {
+    hc_prefill_stage1_kernel<false><<<grid1, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+        nullptr, nullptr,
+        weight.data_ptr<float>(),
+        partial.data_ptr<float>(),
+        rows);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  const bool do_norm = rms_weight.has_value() && rms_weight->defined();
+  if (do_norm) {
+    hc_prefill_stage2_kernel<true><<<rows, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+        partial.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        base.data_ptr<float>(),
+        reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+        post_out.data_ptr<float>(),
+        reinterpret_cast<const half*>(rms_weight->data_ptr<at::Half>()),
+        static_cast<float>(magnitude),
+        static_cast<float>(hc_eps),
+        static_cast<float>(norm_eps),
+        static_cast<float>(rms_eps));
+  } else {
+    hc_prefill_stage2_kernel<false><<<rows, 128, 0, stream>>>(
+        reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+        partial.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        base.data_ptr<float>(),
+        reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+        post_out.data_ptr<float>(),
+        nullptr,
+        static_cast<float>(magnitude),
+        static_cast<float>(hc_eps),
+        static_cast<float>(norm_eps),
+        0.f);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {reduced, post_out, updated};
+}
+
+Result prefill_hc_bridge_meta(
+    const at::Tensor& residual,
+    const std::optional<at::Tensor>& previous,
+    const std::optional<at::Tensor>& previous_post,
+    const at::Tensor& weight,
+    const at::Tensor& scale,
+    const at::Tensor& base,
+    double magnitude,
+    double hc_eps,
+    double norm_eps,
+    const std::optional<at::Tensor>& rms_weight,
+    double rms_eps,
+    bool inplace) {
+  const int64_t rows = residual.size(0);
+  auto reduced = at::empty({rows, kHidden}, residual.options());
+  auto post_out = at::empty({rows, kChannels}, residual.options().dtype(at::kFloat));
+  auto updated = at::empty(residual.sizes(), residual.options());
+  return {reduced, post_out, updated};
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
@@ -440,14 +757,19 @@ TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
   m.def("f7_hc_bridge(Tensor residual, Tensor? previous, Tensor? previous_post,"
         " Tensor weight, Tensor scale, Tensor base, float magnitude, float hc_eps,"
         " float norm_eps, bool? split_big_mix=None) -> (Tensor, Tensor, Tensor)");
+  m.def("prefill_hc_bridge(Tensor residual, Tensor? previous, Tensor? previous_post,"
+        " Tensor weight, Tensor scale, Tensor base, float magnitude, float hc_eps,"
+        " float norm_eps, Tensor? rms_weight=None, float rms_eps=1e-5, bool inplace=False) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(hy4_sm70, CUDA, m) {
   m.impl("nodes_hc_rms", &run_bridge<true>);
   m.impl("f7_hc_bridge", &hc_bridge);
+  m.impl("prefill_hc_bridge", &prefill_hc_bridge);
 }
 
 TORCH_LIBRARY_IMPL(hy4_sm70, Meta, m) {
   m.impl("nodes_hc_rms", &alloc_bridge_rms);
   m.impl("f7_hc_bridge", &alloc_bridge_optional_split);
+  m.impl("prefill_hc_bridge", &prefill_hc_bridge_meta);
 }

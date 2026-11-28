@@ -432,6 +432,11 @@ class SingleTypeKVCacheManager(ABC):
 
         self.block_pool.free_blocks(ordered_blocks)
         self.num_cached_block.pop(request_id, None)
+        tracked = getattr(self, "_req_replay_blocks", None)
+        if tracked is not None:
+            replay_blocks = tracked.pop(request_id, None)
+            if replay_blocks:
+                self.block_pool.move_to_free_tail(replay_blocks)
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -546,6 +551,13 @@ class SingleTypeKVCacheManager(ABC):
         if replay:
             # A cached replay window remains evictable and does not increase
             # the real-held SWA capacity used by admission and pool sizing.
+            # Track released replay blocks so KVCacheCoordinator.free() moves
+            # them behind Full-Attention blocks in free_block_queue, preventing
+            # SWA tail blocks from being evicted ahead of the prefix they guard.
+            tracked = getattr(self, "_req_replay_blocks", None)
+            if tracked is None:
+                tracked = self._req_replay_blocks = {}
+            tracked.setdefault(request_id, []).extend(replay)
             self.block_pool.free_blocks(replay)
 
     def _cached_windows(self, num_prompt_tokens: int | None) -> list[tuple[int, int]]:
@@ -578,6 +590,8 @@ class SingleTypeKVCacheManager(ABC):
             )
             last = max(0, last_match // alignment) * alignment
         boundaries = {last} if last > 0 else set()
+        if last > alignment and not self.mamba_replay_lookbehind:
+            boundaries.add(last - alignment)
         if self.retention_interval:
             boundaries.update(
                 range(self.retention_interval, last, self.retention_interval)

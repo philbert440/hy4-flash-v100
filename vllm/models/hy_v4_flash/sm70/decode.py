@@ -196,17 +196,24 @@ def store_verify_group(
     DIM: tl.constexpr,
     PAGE: tl.constexpr,
     PAGES_PER_BLOCK: tl.constexpr,
+    WORLD: tl.constexpr = 1,
+    RANK: tl.constexpr = 0,
 ):
     request = tl.program_id(0)
     close = tl.program_id(1)
     length = tl.load(Lengths + request)
     group = (length - WIDTH) // RATIO + close
-    if (group + 1) * RATIO <= length and tl.load(Slots + request * WIDTH) >= 0:
-        logical_page = group // PAGE
+    if (
+        (group + 1) * RATIO <= length
+        and tl.load(Slots + request * WIDTH) >= 0
+        and (group % WORLD == RANK)
+    ):
+        local_group = group // WORLD
+        logical_page = local_group // PAGE
         block = tl.load(Table + request * table_stride + logical_page // PAGES_PER_BLOCK)
         page = block * PAGES_PER_BLOCK + logical_page % PAGES_PER_BLOCK
         dst = Pool + page.to(tl.int64) * pool_page_stride
-        dst += (group % PAGE) * pool_row_stride
+        dst += (local_group % PAGE) * pool_row_stride
         d = tl.arange(0, DIM)
         tl.store(dst + d, tl.load(Pooled + (request * CLOSES + close) * DIM + d))
 
