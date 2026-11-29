@@ -285,7 +285,8 @@ class DFlyProposer:
             torch.empty(shape, dtype=dtype, device=self.device)
             for shape, dtype in specs
         )
-        self.workspace = DraftWorkspace(scratch, offsets, state, accum)
+        offsets_i64 = offsets.to(torch.int64)
+        self.workspace = DraftWorkspace(scratch, offsets, state, accum, offsets_i64)
 
     def make_verification_graph(
         self, tokens: int, width: int = QUERY_WIDTH

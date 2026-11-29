@@ -38,10 +38,18 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from .cache import POOL_PAGE, FlashCache, FlashMetadata, FlashSWABackend
 from .dcp import apply_attn_sink
 from .decode import decode_slots
-from ..nvidia.boundary_ar import can_fuse_reduce_norm, reduce_norm
+from ..nvidia.boundary_ar import (
+    can_fuse_reduce_finish_norm,
+    can_fuse_reduce_norm,
+    reduce_finish_norm,
+    reduce_norm,
+)
 from ..profile import speed_setting
 from . import w8
 from .dense import enable_skinny
+from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+    load_hy4_sm70_operator,
+)
 from .f7_attn import (
     F7_ATTN_SHORT_SPLITS,
     F7_FP8_DS_MLA_BYTES,
@@ -283,9 +291,17 @@ class HYV4FlashMLA(nn.Module):
 
         return q, kv_c, k_pe, q_c, cos, sin, w_uv
 
-    def _project_with_gate(self, positions: torch.Tensor, hidden_states: torch.Tensor):
+    def _project_with_gate(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        prep_args: tuple[torch.Tensor, ...] = (),
+    ):
         if can_use_f7_attn_prep(self, positions, hidden_states):
-            return run_f7_attn_prep(self, positions, hidden_states)
+            return run_f7_attn_prep(
+                self, positions, hidden_states, prep_args=prep_args
+            )
         q, kv_c, k_pe, q_c, cos, sin, w_uv = self._project(positions, hidden_states)
         return q, kv_c, k_pe, q_c, cos, sin, w_uv, None
 
@@ -312,6 +328,13 @@ class HYV4FlashMLA(nn.Module):
 
     def _output_projection(self, x: torch.Tensor) -> torch.Tensor:
         norm = self.post_proj_norm
+        if self._boundary_ar_norm and can_fuse_reduce_finish_norm(x, norm, self.o_proj):
+            assert norm is not None
+            load_hy4_sm70_operator("w8_projection_partial")
+            part = torch.ops.hy4_sm70.w8_projection_partial(
+                x, self.o_proj.weight, 3072, 0
+            )
+            return reduce_finish_norm(part, norm)
         if self._boundary_ar_norm and can_fuse_reduce_norm(x, norm):
             assert norm is not None
             return self.o_proj(x, reduce_output=partial(reduce_norm, norm=norm))[0]
@@ -622,7 +645,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                         )
             return out, False
         if graph is not None:
-            counts = self._verification_slots(
+            indices, counts = self._verification_slots(
                 hidden_states[:tokens],
                 q_c[:tokens],
                 take_tokens(positions, tokens),
@@ -632,6 +655,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                 indices,
                 page,
                 graph,
+                context,
             )
         elif q.is_cuda and main.decode:
             counts = self._decode_slots(
@@ -865,13 +889,22 @@ class HYV4FlashAttention(HYV4FlashMLA):
         indices: torch.Tensor,
         page: int,
         graph: "VerificationGraph",
-    ) -> torch.Tensor:
+        context=None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         main = metadata[self.attn.prefix]
         width = graph.width
         tokens = hidden.shape[0]
         batch = tokens // width
-        offsets = torch.arange(1 - width, 1, device=positions.device, dtype=torch.int32)
-        lengths = (main.seq_lens[:batch, None] + offsets).flatten()
+        ak = context.additional_kwargs if context is not None else None
+        len_key = ("_hy4_vlen", id(main.seq_lens), batch, width)
+        lengths = ak.get(len_key) if ak is not None else None
+        if lengths is None:
+            offsets = torch.arange(
+                1 - width, 1, device=positions.device, dtype=torch.int32
+            )
+            lengths = (main.seq_lens[:batch, None] + offsets).flatten()
+            if ak is not None:
+                ak[len_key] = lengths
         slots = main.slot_mapping[:tokens]
         local_width = self.width // self.dcp_world
         active_slots = (
@@ -879,6 +912,43 @@ class HYV4FlashAttention(HYV4FlashMLA):
             if self.dcp_group is None
             else metadata[self._swa_prefix].slot_mapping[:tokens]
         )
+        if (
+            self.indexer is None
+            and self.dcp_group is None
+            and not self._capture_dfly
+            and ak is not None
+        ):
+            swa_key = (
+                "_hy4_vswa",
+                id(main.block_table),
+                id(active_slots),
+                id(lengths),
+                local_width,
+                page,
+                width,
+            )
+            cached_swa = ak.get(swa_key)
+            if cached_swa is not None:
+                return cached_swa
+            swa_indices = torch.empty(
+                (tokens, local_width), dtype=indices.dtype, device=indices.device
+            )
+            counts = torch.empty_like(lengths)
+            decode_slots(
+                lengths,
+                active_slots,
+                main.block_table,
+                None,
+                swa_indices,
+                counts,
+                page,
+                1,
+                self.dcp_world,
+                self.dcp_rank,
+                query_width=width,
+            )
+            ak[swa_key] = (swa_indices, counts)
+            return swa_indices, counts
         groups = None
         ratio = 1
         if self.indexer is not None:
@@ -915,7 +985,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
             self.dcp_rank,
             query_width=width,
         )
-        return counts
+        return indices, counts
 
     def _read_cache(
         self,
@@ -1068,21 +1138,23 @@ class HYV4FlashAttention(HYV4FlashMLA):
         prep_writes_indices = False
         if can_use_f7_attn_prep(self, positions, hidden_states):
             cache = self.attn.kv_cache
+            is_verify_graph = "hy4_verify_graph" in context.additional_kwargs
             if (
                 self._attncore_prep
                 and main is not None
                 and tokens > 0
-                and main.decode
+                and (main.decode or is_verify_graph)
                 and main.verification is None
-                and not self._capture_dfly
-                and "hy4_verify_graph" not in context.additional_kwargs
                 and self.dcp_world == 1
                 and cache.dtype == torch.uint8
                 and cache.shape[-1] == F7_FP8_DS_MLA_BYTES
                 and cache.stride(-1) == 1
             ):
                 prep_writes_indices = (
-                    self.is_window_layer or self._bypass_index_history()
+                    main.decode
+                    and not is_verify_graph
+                    and not self._capture_dfly
+                    and (self.is_window_layer or self._bypass_index_history())
                 )
                 prep_args = (cache, main.slot_mapping[:tokens])
                 if prep_writes_indices:

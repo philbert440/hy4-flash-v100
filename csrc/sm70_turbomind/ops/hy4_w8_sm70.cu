@@ -7,6 +7,9 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+#include <math_constants.h>
 #include <torch/library.h>
 #include <type_traits>
 
@@ -933,6 +936,314 @@ at::Tensor projection_cond_meta(
   return at::empty({x.size(0), n}, x.options().dtype(at::kHalf));
 }
 
+// Consolidated Hy4-flash MoE entry: fused (latent_down W8 g128 + router FP16 GEMV) + (latent finish + parallel_top16).
+// Eliminates 2 kernel launches per MoE layer (82 launches/step) and packs router + latent_down onto all 80 SMs.
+template <int M>
+__global__ void __launch_bounds__(128) hy4_moe_entry_gemm_kernel(
+    const half* __restrict__ input,
+    const uint8_t* __restrict__ latent_packed,
+    const half* __restrict__ router_weight,
+    float* __restrict__ latent_partial,
+    float* __restrict__ router_partial,
+    int latent_n, int k) {
+  const int latent_tiles = (latent_n + 31) / 32;  // 48 for 1536
+  const int split = blockIdx.y;                   // 0..7
+  const int splits_y = gridDim.y;                 // 8
+  if (blockIdx.x < latent_tiles) {
+    // Exact w8_project<true, 128, half, false> for latent_down
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int quad = (lane >> 2) & 3;
+    const int tile = blockIdx.x * 4 + quad;
+    const int col_tiles = padded_n(latent_n) / 8;
+    const int wsplit = split * 4 + warp;
+    const int chunks = k / 16;
+    const int total_splits = splits_y * 4;
+    const int begin = chunks * wsplit / total_splits;
+    const int end = chunks * (wsplit + 1) / total_splits;
+    float acc[1][8] = {};
+    warp_project<1, false, false, 128>(
+        input, latent_packed, M, latent_n, k, min(tile, col_tiles - 1), begin, end, end - begin, acc);
+    __shared__ float red[4][8][32];
+    if (tile < col_tiles) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        red[warp][acc_row(i, lane)][quad * 8 + acc_col(i, lane)] = acc[0][i];
+      }
+    }
+    __syncthreads();
+    const int local_col = threadIdx.x & 31;
+    const int col = blockIdx.x * 32 + local_col;
+    if (col >= latent_n) return;
+    for (int row = warp; row < M; row += 4) {
+      const float sum = red[0][row][local_col] + red[1][row][local_col]
+                      + red[2][row][local_col] + red[3][row][local_col];
+      latent_partial[(split * M + row) * latent_n + col] = sum;
+    }
+    return;
+  }
+
+  // Router branch: 16 x 8 = 128 CTAs (512 warps = 1 full expert/warp, zero split-K).
+  // Exact bit-for-bit match to hy4_boundary_router_sm70.cu with zero SMEM!
+  struct alignas(8) Half4 { half2 lo; half2 hi; };
+  constexpr int kRouterExperts = 512;
+  const int rblock = (blockIdx.x - latent_tiles) * splits_y + split;  // 0..127
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int expert = rblock * 4 + warp;
+  const auto* w4 = reinterpret_cast<const Half4*>(router_weight) +
+                   static_cast<int64_t>(expert) * (k / 4);
+  float sums[M];
+#pragma unroll
+  for (int row = 0; row < M; ++row) sums[row] = 0.0f;
+  for (int i = lane; i < k / 4; i += 32) {
+    const Half4 hw = w4[i];
+    const float2 wlo = __half22float2(hw.lo);
+    const float2 whi = __half22float2(hw.hi);
+#pragma unroll
+    for (int row = 0; row < M; ++row) {
+      const auto* x2 = reinterpret_cast<const half2*>(input + row * k);
+      const float2 xlo = __half22float2(x2[2 * i]);
+      const float2 xhi = __half22float2(x2[2 * i + 1]);
+      sums[row] = fmaf(wlo.x, xlo.x, sums[row]);
+      sums[row] = fmaf(wlo.y, xlo.y, sums[row]);
+      sums[row] = fmaf(whi.x, xhi.x, sums[row]);
+      sums[row] = fmaf(whi.y, xhi.y, sums[row]);
+    }
+  }
+#pragma unroll
+  for (int row = 0; row < M; ++row) {
+    float v = sums[row];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+      router_partial[row * kRouterExperts + expert] = v;
+    }
+  }
+}
+
+__device__ __forceinline__ float hy4_sigmoid_f(float x) {
+  return 0.5f * tanhf(0.5f * x) + 0.5f;
+}
+
+__device__ __forceinline__ uint64_t hy4_rank_key(float score, int expert) {
+  if (!(score > -CUDART_INF_F)) return 0;
+  const unsigned bits = score == 0.f ? 0 : __float_as_uint(score);
+  const unsigned ordered = (bits & 0x80000000U) ? ~bits : (bits ^ 0x80000000U);
+  return (static_cast<uint64_t>(ordered) << 9) | (511 - expert);
+}
+
+__device__ __forceinline__ uint64_t hy4_select_partner(uint64_t key, int step, bool take_max) {
+  const uint64_t other = __shfl_xor_sync(0xffffffffu, key, step);
+  return take_max ? max(key, other) : min(key, other);
+}
+
+__global__ void __launch_bounds__(512) hy4_moe_entry_epilogue_kernel(
+    const float* __restrict__ latent_partial,
+    const float* __restrict__ router_partial,
+    const float* __restrict__ bias,
+    half* __restrict__ latent_out,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ topk_ids,
+    int m, int latent_n, int splits, bool renorm, float scale) {
+  if (blockIdx.x >= m) {
+    // Finish latent_down split-K reduction in parallel on remaining SMs!
+    const int fblock = blockIdx.x - m;
+    const int idx = fblock * 512 + threadIdx.x;
+    const int count = m * latent_n;
+    if (idx >= count) return;
+    float sum = latent_partial[idx];
+    for (int s = 1; s < splits; ++s) {
+      sum += latent_partial[s * count + idx];
+    }
+    latent_out[idx] = static_cast<half>(sum);
+    return;
+  }
+
+  // Top-16 routing on router_partial[0..splits-1, row, 0..511]
+  constexpr int kExperts = 512;
+  constexpr int kTopK = 16;
+  const int row = blockIdx.x;
+  const int expert = threadIdx.x;
+  const int lane = expert & 31;
+  const int warp = expert >> 5;
+  auto tile = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
+
+  const float raw = router_partial[row * kExperts + expert];
+  __shared__ float s_logits[kExperts];
+  s_logits[expert] = raw;
+  const float corrected = hy4_sigmoid_f(raw) + bias[expert];
+
+  __shared__ uint64_t candidates[kExperts / 2];
+  __shared__ bool group_valid;
+  if (__syncthreads_or(!(corrected > -0x1.fffffep126f) || !isfinite(corrected))) {
+    if (expert == 0) {
+      float first = -CUDART_INF_F, second = -CUDART_INF_F;
+      for (int i = 0; i < kExperts; ++i) {
+        const float val = hy4_sigmoid_f(s_logits[i]) + bias[i];
+        if (val > first) { second = first; first = val; }
+        else if (val > second) { second = val; }
+      }
+      group_valid = first + second > -CUDART_INF_F;
+    }
+    __syncthreads();
+    if (!group_valid) {
+      if (expert < kTopK) {
+        topk_weights[row * kTopK + expert] = 1.f / kTopK;
+        topk_ids[row * kTopK + expert] = expert;
+      }
+      return;
+    }
+  }
+
+  uint64_t key = isfinite(raw) ? hy4_rank_key(corrected, expert) : 0;
+#pragma unroll
+  for (int width = 2; width <= 32; width *= 2) {
+#pragma unroll
+    for (int step = width / 2; step; step /= 2) {
+      key = hy4_select_partner(key, step, ((lane & width) == 0) == ((lane & step) == 0));
+    }
+  }
+  if (lane < kTopK) candidates[warp * kTopK + lane] = key;
+  __syncthreads();
+
+#pragma unroll
+  for (int span = 1; span < kExperts / 32; span *= 2) {
+    if (warp % (2 * span) == 0) {
+      key = lane < kTopK ? candidates[warp * kTopK + lane]
+                         : candidates[(warp + span) * kTopK + 31 - lane];
+#pragma unroll
+      for (int step = kTopK; step; step /= 2) {
+        key = hy4_select_partner(key, step, (lane & step) == 0);
+      }
+      if (lane < kTopK && span < kExperts / 64) {
+        candidates[warp * kTopK + lane] = key;
+      }
+    }
+    if (span < kExperts / 64) __syncthreads();
+  }
+
+  if (warp == 0) {
+    const int idx = key == 0 ? 0 : kExperts - 1 - (key & (kExperts - 1));
+    const float unbiased = lane < kTopK ? hy4_sigmoid_f(s_logits[idx]) : 0.f;
+    if (renorm) {
+      scale /= 1e-20f + cooperative_groups::reduce(tile, unbiased, cooperative_groups::plus<float>());
+    }
+    if (lane < kTopK) {
+      topk_ids[row * kTopK + lane] = idx;
+      topk_weights[row * kTopK + lane] = unbiased * scale;
+    }
+  }
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry(
+    const at::Tensor& x, const at::Tensor& latent_w8, const at::Tensor& router_w,
+    const at::Tensor& bias, int64_t latent_n, bool renorm, double scale) {
+  const int m = static_cast<int>(x.size(0));
+  const int k = static_cast<int>(x.size(1));
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kHalf && x.is_contiguous() &&
+              x.dim() == 2 && m >= 1 && m <= 8 && k == 3072 &&
+              router_w.scalar_type() == at::kHalf && router_w.is_contiguous() &&
+              router_w.sizes() == at::IntArrayRef({512, 3072}) &&
+              bias.scalar_type() == at::kFloat && bias.is_contiguous() &&
+              bias.sizes() == at::IntArrayRef({512}) &&
+              latent_w8.scalar_type() == at::kByte && latent_w8.is_contiguous() &&
+              latent_w8.numel() == matrix_bytes(latent_n, k, 128),
+              "hy4_moe_entry contract");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  constexpr int splits = 8;
+  const int latent_tiles = (static_cast<int>(latent_n) + 31) / 32;
+  auto latent_partial = at::empty({splits, m, latent_n}, x.options().dtype(at::kFloat));
+  auto router_partial = at::empty({m, 512}, x.options().dtype(at::kFloat));
+  auto latent_out = at::empty({m, latent_n}, x.options().dtype(at::kHalf));
+  auto topk_weights = at::empty({m, 16}, x.options().dtype(at::kFloat));
+  auto topk_ids = at::empty({m, 16}, x.options().dtype(at::kInt));
+  const auto* xptr = reinterpret_cast<const half*>(x.const_data_ptr<at::Half>());
+  const auto* lwptr = latent_w8.const_data_ptr<uint8_t>();
+  const auto* rwptr = reinterpret_cast<const half*>(router_w.const_data_ptr<at::Half>());
+  auto* lp = latent_partial.mutable_data_ptr<float>();
+  auto* rp = router_partial.mutable_data_ptr<float>();
+  const dim3 grid1(latent_tiles + 16, splits, 1);
+  switch (m) {
+    case 1: hy4_moe_entry_gemm_kernel<1><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 2: hy4_moe_entry_gemm_kernel<2><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 3: hy4_moe_entry_gemm_kernel<3><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 4: hy4_moe_entry_gemm_kernel<4><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 5: hy4_moe_entry_gemm_kernel<5><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 6: hy4_moe_entry_gemm_kernel<6><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 7: hy4_moe_entry_gemm_kernel<7><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+    case 8: hy4_moe_entry_gemm_kernel<8><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
+  }
+  const int finish_blocks = (m * static_cast<int>(latent_n) + 511) / 512;
+  hy4_moe_entry_epilogue_kernel<<<m + finish_blocks, 512, 0, stream>>>(
+      lp, rp, bias.const_data_ptr<float>(),
+      reinterpret_cast<half*>(latent_out.mutable_data_ptr<at::Half>()),
+      topk_weights.mutable_data_ptr<float>(),
+      topk_ids.mutable_data_ptr<int32_t>(),
+      m, static_cast<int>(latent_n), splits, renorm, static_cast<float>(scale));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {latent_out, topk_weights, topk_ids};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry_meta(
+    const at::Tensor& x, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    int64_t latent_n, bool, double) {
+  const int64_t m = x.size(0);
+  return {
+      at::empty({m, latent_n}, x.options().dtype(at::kHalf)),
+      at::empty({m, 16}, x.options().dtype(at::kFloat)),
+      at::empty({m, 16}, x.options().dtype(at::kInt)),
+  };
+}
+
+at::Tensor projection_partial_128(
+    const at::Tensor& x, const at::Tensor& w, int64_t n, int64_t override_splits) {
+  TORCH_CHECK(x.dim() == 2);
+  const int m = x.size(0);
+  const int k = x.size(1);
+  TORCH_CHECK(x.is_cuda() && x.device() == w.device() &&
+              x.scalar_type() == at::kHalf && w.scalar_type() == at::kByte &&
+              x.is_contiguous() && w.is_contiguous() &&
+              x.storage_offset() % 8 == 0 && w.storage_offset() % 16 == 0 &&
+              m >= 1 && m <= 8 && n > 0 && k > 0 && k % 16 == 0 &&
+              w.numel() == matrix_bytes(n, k, 128),
+              "Unsupported Hy4 W8 partial projection");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int tiles = (static_cast<int>(n) + 31) / 32;
+  int splits = static_cast<int>(override_splits);
+  if (splits == 0) {
+    if (k >= 1536 || (k >= 1024 && tiles < 80)) splits = 8;
+    else splits = k >= 512 ? 4 : 1;
+  }
+  TORCH_CHECK(splits > 1, "w8_projection_partial requires splits > 1");
+  auto partial = at::empty({splits, m, n}, x.options().dtype(at::kFloat));
+  w8_project<true, 128, half, false><<<dim3(tiles, splits, 1), 128, 0, stream>>>(
+      reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
+      w.const_data_ptr<uint8_t>(),
+      nullptr,
+      partial.mutable_data_ptr<float>(),
+      nullptr,
+      m, static_cast<int>(n), k);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return partial;
+}
+
+at::Tensor projection_partial_128_meta(
+    const at::Tensor& x, const at::Tensor&, int64_t n, int64_t override_splits) {
+  const int k = x.size(1);
+  const int tiles = (static_cast<int>(n) + 31) / 32;
+  int splits = static_cast<int>(override_splits);
+  if (splits == 0) {
+    if (k >= 1536 || (k >= 1024 && tiles < 80)) splits = 8;
+    else splits = k >= 512 ? 4 : 1;
+  }
+  return at::empty({splits, x.size(0), n}, x.options().dtype(at::kFloat));
+}
+
 constexpr int kMaxDflyLayers = 16;
 struct DflyStagePtrs {
   const int32_t* src_slots[kMaxDflyLayers];
@@ -1171,4 +1482,10 @@ TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
   m.impl("dfly_stage_c1_inputs", c10::DispatchKey::CUDA, &dfly_stage_c1_inputs);
   m.def("hy4_reconcile_tails(Tensor(a!)[] dst_tails, Tensor[] block_tables, Tensor src_packed, int req_idx, int src_offset, int dst_offset, int count) -> ()");
   m.impl("hy4_reconcile_tails", c10::DispatchKey::CUDA, &hy4_reconcile_tails);
+  m.def("moe_entry(Tensor x, Tensor latent_w8, Tensor router_w, Tensor bias, int latent_n, bool renorm, float scale) -> (Tensor, Tensor, Tensor)");
+  m.impl("moe_entry", c10::DispatchKey::CUDA, &hy4_moe_entry);
+  m.impl("moe_entry", c10::DispatchKey::Meta, &hy4_moe_entry_meta);
+  m.def("w8_projection_partial(Tensor x, Tensor packed, int n, int splits=0) -> Tensor");
+  m.impl("w8_projection_partial", c10::DispatchKey::CUDA, &projection_partial_128);
+  m.impl("w8_projection_partial", c10::DispatchKey::Meta, &projection_partial_128_meta);
 }

@@ -88,3 +88,61 @@ def reduce_norm(
     if other is not None:
         x = x + other
     return norm(tensor_model_parallel_all_reduce(x))
+def can_fuse_reduce_finish_norm(
+    x: torch.Tensor, norm: RMSNorm | None, proj: torch.nn.Module
+) -> bool:
+    if not can_fuse_reduce_norm(x, norm):
+        return False
+    shape = getattr(proj, "_hy4_w8_shape", None)
+    weight = getattr(proj, "weight", None)
+    qm = getattr(proj, "quant_method", None)
+    if not (
+        shape is not None
+        and shape[0] == 3072
+        and shape[1] == x.shape[-1]
+        and shape[1] >= 1536
+        and shape[1] % 16 == 0
+        and isinstance(weight, torch.Tensor)
+        and weight.is_cuda
+        and weight.dtype == torch.uint8
+        and weight.is_contiguous()
+        and getattr(qm, "group_size", None) == 128
+        and getattr(proj, "bias", None) is None
+        and x.is_contiguous()
+        and x.storage_offset() % 8 == 0
+    ):
+        return False
+    comm = get_tp_group().device_communicator
+    ca = getattr(comm, "ca_comm", None)
+    return bool(
+        ca is not None
+        and comm.use_custom_allreduce
+        and not ca.disabled
+        and ca.fully_connected
+        and ca.sm70_tp4_push_buffer_ptrs is not None
+        and ca._policy.native.raw("custom_allreduce_algo") is None
+        and ca._policy.native.raw("sm70_tp4_push_allreduce_small_messages") == "1"
+        and not comm.ring_comm.status["enabled"]
+    )
+
+
+def reduce_finish_norm(
+    partial: torch.Tensor, norm: RMSNorm, other: torch.Tensor | None = None
+) -> torch.Tensor:
+    comm = get_tp_group().device_communicator
+    ca = getattr(comm, "ca_comm", None)
+    assert ca is not None and ca.sm70_tp4_push_buffer_ptrs is not None
+    load_hy4_sm70_operator("boundary_ar_finish_norm")
+    logger.info_once(
+        "Hy4 SM70 fused W8-finish + TP4 push RMSNorm active for %d rows, local add=%s",
+        partial.shape[1],
+        other is not None,
+    )
+    return torch.ops.hy4_sm70.boundary_ar_finish_norm(
+        partial,
+        other,
+        norm.weight,
+        norm.variance_epsilon,
+        ca.sm70_tp4_push_buffer_ptrs,
+        ca.rank,
+    )

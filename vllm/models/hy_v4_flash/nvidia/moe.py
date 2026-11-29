@@ -31,7 +31,13 @@ from vllm.models.hy_v4_flash.sm70.dense import (
 )
 from vllm.platforms import current_platform
 
-from .boundary_ar import can_fuse_reduce_norm, reduce_norm, small_rows
+from .boundary_ar import (
+    can_fuse_reduce_finish_norm,
+    can_fuse_reduce_norm,
+    reduce_finish_norm,
+    reduce_norm,
+    small_rows,
+)
 
 
 class HYV4FlashFeedForward(HYV4FeedForward):
@@ -273,20 +279,63 @@ class HYV4FlashMoE(HYV4MoEFused):
             )
         )
 
+    def _can_use_moe_entry(self, x: torch.Tensor) -> bool:
+        router = self.experts.router
+        down = self.routed_expert_down_proj
+        if not (
+            self._boundary_router_input
+            and not envs.VLLM_BATCH_INVARIANT
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] == 3072
+            and x.is_contiguous()
+            and x.storage_offset() % 8 == 0
+            and getattr(router, "parallel_top16", False)
+            and getattr(router, "e_score_correction_bias", None) is not None
+            and router.e_score_correction_bias.dtype == torch.float32
+            and router.e_score_correction_bias.is_contiguous()
+            and self.gate.bias is None
+            and self.gate.weight.dtype == torch.float16
+            and self.gate.weight.shape == (512, 3072)
+            and self.gate.weight.is_contiguous()
+            and down is not None
+            and getattr(down, "_hy4_w8_shape", None) == (1536, 3072)
+            and getattr(down.quant_method, "group_size", None) == 128
+            and getattr(down, "bias", None) is None
+            and down.weight.dtype == torch.uint8
+            and current_platform.is_device_capability(70)
+        ):
+            return False
+        return True
+
     def _experts4_partials(
-        self, x: torch.Tensor
+        self, x: torch.Tensor, *, return_up_partial: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The runner's partial path without the aux stream: same latent-down,
-        # router selection and latent-up calls; the shared expert rides inside
-        # the ring W13/W2 launches.
+        # The runner's partial path without the aux stream: consolidated
+        # moe_entry (latent-down + router + top16) and ring W13/W2 with shared.
         experts = self.experts
         runner = experts.runner
         shared = self.shared_experts
         assert shared is not None
-        logits = self._router_logits(x)
         experts.ensure_moe_quant_config_init()
-        latent, _ = runner.apply_routed_input_transform(x)
-        weights, ids = experts.router.select_experts(latent, logits)
+        if self._can_use_moe_entry(x):
+            load_hy4_sm70_operator("moe_entry")
+            router = experts.router
+            latent, weights, ids = torch.ops.hy4_sm70.moe_entry(
+                x,
+                self.routed_expert_down_proj.weight,
+                self.gate.weight,
+                router.e_score_correction_bias,
+                1536,
+                bool(router.renormalize),
+                float(router.routed_scaling_factor),
+            )
+        else:
+            logits = self._router_logits(x)
+            latent, _ = runner.apply_routed_input_transform(x)
+            weights, ids = experts.router.select_experts(latent, logits)
         result = experts.quant_method.apply_hy4_experts4(
             experts, latent, weights, ids, x,
             shared.gate_up_proj.weight, shared.down_proj.weight,
@@ -298,6 +347,27 @@ class HYV4FlashMoE(HYV4MoEFused):
             shared_out = shared(x)
         else:
             routed, shared_out = result
+        if return_up_partial:
+            up = self.routed_expert_up_proj
+            if (
+                up is not None
+                and routed.is_cuda
+                and routed.dtype == torch.float16
+                and routed.ndim == 2
+                and 1 <= routed.shape[0] <= 8
+                and routed.shape[1] == 1536
+                and routed.is_contiguous()
+                and routed.storage_offset() % 8 == 0
+                and getattr(up, "_hy4_w8_shape", None) == (3072, 1536)
+                and getattr(up.quant_method, "group_size", None) == 128
+                and getattr(up, "bias", None) is None
+                and up.weight.dtype == torch.uint8
+            ):
+                load_hy4_sm70_operator("w8_projection_partial")
+                routed_partial = torch.ops.hy4_sm70.w8_projection_partial(
+                    routed, up.weight, 3072, 0
+                )
+                return routed_partial, shared_out
         return runner.apply_routed_output_transform(routed), shared_out
 
     def _experts4b_supported(self, x: torch.Tensor) -> bool:
@@ -354,7 +424,27 @@ class HYV4FlashMoE(HYV4MoEFused):
                 and not communication_policy().moe_add_allreduce
             ):
                 if self._experts4_supported(hidden_states):
-                    routed, shared = self._experts4_partials(hidden_states)
+                    up = self.routed_expert_up_proj
+                    use_finish_ar = (
+                        up is not None
+                        and self.combine_output_norm is not None
+                        and getattr(up, "_hy4_w8_shape", None) == (3072, 1536)
+                        and getattr(up.quant_method, "group_size", None) == 128
+                        and getattr(up, "bias", None) is None
+                        and up.weight.dtype == torch.uint8
+                        and 1 <= hidden_states.shape[0] <= 8
+                    )
+                    if use_finish_ar:
+                        use_finish_ar = can_fuse_reduce_norm(
+                            hidden_states, self.combine_output_norm
+                        )
+                    routed, shared = self._experts4_partials(
+                        hidden_states, return_up_partial=use_finish_ar
+                    )
+                    if use_finish_ar and routed.dim() == 3:
+                        return reduce_finish_norm(
+                            routed, self.combine_output_norm, shared
+                        )
                     return reduce_norm(shared, self.combine_output_norm, routed)
                 routed, shared = experts.forward_partials(
                     hidden_states, self._router_logits(hidden_states)

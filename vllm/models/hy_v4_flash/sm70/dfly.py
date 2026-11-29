@@ -19,7 +19,7 @@ from . import w8
 from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 from .attention import HYV4FlashMLA
 from .dcp import apply_attn_sink
-from .f7_attn import can_use_f7_attn_out, f7_rope_phase_scope, run_f7_attn_out
+from .f7_attn import can_use_f7_attn_out, can_use_f7_attn_prep, f7_rope_phase_scope, run_f7_attn_out
 from .kernels import (
     _unpack_fp8_ds_mla_torch,
     cache_fp8_ds_mla,
@@ -66,32 +66,49 @@ def _attend_torch(q, history, scratch, sink, scale, latent):
 
 
 class DraftWorkspace:
-    def __init__(self, scratch, offsets, state=None, accum=None):
+    def __init__(self, scratch, offsets, state=None, accum=None, offsets_i64=None):
         self.scratch = scratch
         self.offsets = offsets
         self.state = state
         self.accum = accum
+        self.offsets_i64 = offsets_i64
 
 
 class DFlyAttention(HYV4FlashMLA):
     def forward(
         self, positions, hidden, history: DraftHistory, workspace: DraftWorkspace
     ):
+        scratch = workspace.scratch[: history.slots.shape[0]]
+        prep_writes_cache = False
         if self._f7_attn_prep:
+            prep_args = ()
+            if (
+                hidden.is_cuda
+                and scratch.dtype == torch.uint8
+                and scratch.dim() == 3
+                and scratch.shape[-1] == 656
+                and scratch.stride(-1) == 1
+                and workspace.offsets_i64 is not None
+                and can_use_f7_attn_prep(self, positions, hidden)
+            ):
+                prep_args = (scratch, workspace.offsets_i64[: hidden.shape[0]])
+                prep_writes_cache = True
             q, kv_c, k_pe, _, _, _, w_uv, gate_sig = self._project_with_gate(
-                positions, hidden
+                positions, hidden, prep_args=prep_args
             )
         else:
             q, kv_c, k_pe, _, _, _, w_uv = self._project(positions, hidden)
             gate_sig = None
-        scratch = workspace.scratch[: history.slots.shape[0]]
-        if scratch.dtype == torch.uint8:
-            if q.is_cuda:
-                cache_fp8_ds_mla(kv_c, k_pe, scratch, workspace.offsets[: q.shape[0]])
+        if not prep_writes_cache:
+            if scratch.dtype == torch.uint8:
+                if q.is_cuda:
+                    cache_fp8_ds_mla(
+                        kv_c, k_pe, scratch, workspace.offsets[: q.shape[0]]
+                    )
+                else:
+                    scratch.copy_(pack_fp8_ds_mla_torch(kv_c, k_pe).view_as(scratch))
             else:
-                scratch.copy_(pack_fp8_ds_mla_torch(kv_c, k_pe).view_as(scratch))
-        else:
-            torch.cat((kv_c, k_pe), dim=-1, out=scratch.flatten(0, 1))
+                torch.cat((kv_c, k_pe), dim=-1, out=scratch.flatten(0, 1))
         dcp_group = getattr(self, "dcp_group", None)
         if q.is_cuda and dcp_group is not None:
             q_full = dcp_group.all_gather(q.contiguous(), dim=1)
