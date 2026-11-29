@@ -181,6 +181,9 @@ class HYV4FlashVLForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
+    def get_dfly_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.get_dfly_top_tokens(hidden_states)
+
     def skip_checkpoint_weight(self, name: str) -> bool:
         if name.startswith("vit."):
             return False

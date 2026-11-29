@@ -25,6 +25,8 @@ class _PendingTail:
     end: int
     rows: dict[str, torch.Tensor] = field(default_factory=dict)
     complete: bool = False
+    packed_tails: torch.Tensor | None = None
+    packed_layers: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -207,16 +209,62 @@ class VerificationState:
                 # If a store fails, the old position may already have been
                 # overwritten by a new group's members. Do not retry that ring.
                 state.failed = True
-                for name, tail in tails.items():
-                    ratio = tail.shape[1]
-                    # Only the new open group can be read from the raw ring.
-                    end = span.prefix
-                    start = max(state.position, end // ratio * ratio)
-                    if start < end:
-                        ring = metadata[name].block_table[req, :1]
-                        tail[ring, start % ratio : end % ratio] = state.pending.rows[
-                            name
-                        ][start - state.position : end - state.position]
+                reconciled_fast = False
+                packed_tails = state.pending.packed_tails
+                packed_layers = state.pending.packed_layers
+                if (
+                    packed_tails is not None
+                    and packed_layers is not None
+                    and packed_tails.is_cuda
+                    and len(packed_layers) <= 32
+                    and len(packed_layers) == len(tails)
+                    and all(name in tails for name in packed_layers)
+                ):
+                    dst_tails_list = [tails[name] for name in packed_layers]
+                    ratio = dst_tails_list[0].shape[1]
+                    if all(t.shape[1] == ratio for t in dst_tails_list):
+                        end = span.prefix
+                        start = max(state.position, end // ratio * ratio)
+                        if start < end:
+                            reconcile_op = getattr(self, "_reconcile_tails_op", None)
+                            if reconcile_op is None:
+                                try:
+                                    from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                                        load_hy4_sm70_operator,
+                                    )
+
+                                    load_hy4_sm70_operator("hy4_reconcile_tails")
+                                    reconcile_op = torch.ops.hy4_sm70.hy4_reconcile_tails
+                                except Exception:
+                                    reconcile_op = False
+                                self._reconcile_tails_op = reconcile_op
+                            if reconcile_op:
+                                bt_list = [
+                                    metadata[name].block_table for name in packed_layers
+                                ]
+                                reconcile_op(
+                                    dst_tails_list,
+                                    bt_list,
+                                    packed_tails,
+                                    int(req),
+                                    int(start - state.position),
+                                    int(start % ratio),
+                                    int(end - start),
+                                )
+                                reconciled_fast = True
+                        else:
+                            reconciled_fast = True
+                if not reconciled_fast:
+                    for name, tail in tails.items():
+                        ratio = tail.shape[1]
+                        # Only the new open group can be read from the raw ring.
+                        end = span.prefix
+                        start = max(state.position, end // ratio * ratio)
+                        if start < end:
+                            ring = metadata[name].block_table[req, :1]
+                            tail[ring, start % ratio : end % ratio] = state.pending.rows[
+                                name
+                            ][start - state.position : end - state.position]
                 state.failed = False
 
             state.position = span.prefix
@@ -238,7 +286,16 @@ class VerificationState:
             if graph is not None:
                 # One device copy owns the staging independently of later
                 # replays, including when a later batch changes membership.
-                for name, rows in zip(graph.layers, graph.tails.clone(), strict=True):
+                cloned_tails = graph.tails.clone()
+                single_span = len(pending_by_span) == 1
+                for span, pending in pending_by_span.items():
+                    if single_span and span.begin == 0 and span.end == cloned_tails.shape[1]:
+                        pending.packed_tails = cloned_tails
+                        pending.packed_layers = graph.layers
+                    elif graph.layers:
+                        pending.packed_tails = cloned_tails[:, span.begin:span.end].contiguous()
+                        pending.packed_layers = graph.layers
+                for name, rows in zip(graph.layers, cloned_tails, strict=True):
                     for span, pending in pending_by_span.items():
                         pending.rows[name] = rows[span.begin:span.end]
             if any(

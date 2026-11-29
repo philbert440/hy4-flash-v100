@@ -131,6 +131,7 @@ class DraftGraph:
     token_graphs: tuple[torch.cuda.CUDAGraph, ...] = ()
     # Keep the scoring output alive at the address captured by token_graphs.
     draft_hidden: torch.Tensor | None = None
+    all_tokens_graph: torch.cuda.CUDAGraph | None = None
 
 
 class DFlyProposer:
@@ -464,8 +465,52 @@ class DFlyProposer:
                 ))
             previous = slot
             token_graphs.append(token_graph)
+
+        all_tokens_graph = None
+        if (
+            self.confidence_mode == "variable"
+            and not self.log_confidence
+            and self.confidence_logit_threshold > -math.inf
+            and confidence.is_cuda
+            and confidence.dtype == torch.float16
+        ):
+            conf_1d = confidence.reshape(-1)
+            assert conf_1d.is_contiguous()
+            head_mod = getattr(self.draft_head, "head", None)
+            corr = self.backbone.hidden_correction
+            gated_mods = [m for m in (head_mod, corr.gate_up_proj, corr.down_proj) if m is not None]
+            warm_prev = inputs.anchors
+            try:
+                for offset in range(1, QUERY_WIDTH):
+                    gate = (conf_1d, offset - 1, float(self.confidence_logit_threshold))
+                    for m in gated_mods:
+                        m._hy4_conf_gate = gate
+                    slot = proposed[:, offset - 1]
+                    slot.copy_(self.backbone.pick_next(
+                        warm_hidden[:, offset], warm_prev, self.embed, self.logits,
+                        self.draft_head,
+                    ))
+                    warm_prev = slot
+                all_tokens_graph = torch.cuda.CUDAGraph()
+                prev_all = inputs.anchors
+                with torch.cuda.graph(all_tokens_graph, pool=pool, stream=stream):
+                    for offset in range(1, QUERY_WIDTH):
+                        gate = (conf_1d, offset - 1, float(self.confidence_logit_threshold))
+                        for m in gated_mods:
+                            m._hy4_conf_gate = gate
+                        slot = proposed[:, offset - 1]
+                        slot.copy_(self.backbone.pick_next(
+                            hidden[:, offset], prev_all, self.embed, self.logits,
+                            self.draft_head,
+                        ))
+                        prev_all = slot
+            finally:
+                for m in gated_mods:
+                    if hasattr(m, "_hy4_conf_gate"):
+                        delattr(m, "_hy4_conf_gate")
+
         return DraftGraph(
-            inputs, graph, proposed, confidence, tuple(token_graphs), hidden
+            inputs, graph, proposed, confidence, tuple(token_graphs), hidden, all_tokens_graph
         )
 
     def confidence_width(self, scores: list[float]) -> int:
@@ -569,7 +614,53 @@ class DFlyProposer:
             pos_base += step.position_deltas[0]
 
         w = sampled_token_ids.shape[-1]
-        if w == 1 or source.num_drafts == 0:
+        stage_op = getattr(self, "_fused_stage_op", None)
+        if stage_op is None and target_hidden.is_cuda:
+            try:
+                from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                    load_hy4_sm70_operator,
+                )
+
+                load_hy4_sm70_operator("dfly_stage_c1_inputs")
+                stage_op = torch.ops.hy4_sm70.dfly_stage_c1_inputs
+                logger.info_once("Hy4 DFly2 fused C1 staging kernel enabled")
+            except Exception:
+                stage_op = False
+            self._fused_stage_op = stage_op
+        if (
+            stage_op
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.float16
+            and target_hidden.is_contiguous()
+            and len(histories) <= 16
+        ):
+            dst_slots = getattr(graph.inputs, "_dst_slots", None)
+            if dst_slots is None:
+                dst_slots = [dst.slots for dst in graph.inputs.histories]
+                dst_counts = [dst.counts for dst in graph.inputs.histories]
+                graph.inputs._dst_slots = dst_slots
+                graph.inputs._dst_counts = dst_counts
+            else:
+                dst_counts = graph.inputs._dst_counts
+            src_slots = [src.slots for src in histories]
+            src_counts = [src.counts for src in histories]
+            stage_op(
+                sampled_token_ids[0].contiguous(),
+                target_hidden,
+                graph.inputs.anchors,
+                graph.inputs.positions,
+                graph.inputs.hidden,
+                src_slots,
+                dst_slots,
+                src_counts,
+                dst_counts,
+                int(vocab_size),
+                int(source.num_drafts),
+                int(pos_base),
+                int(hidden_base),
+                int(snap_base),
+            )
+        elif w == 1 or source.num_drafts == 0:
             graph.inputs.anchors.copy_(sampled_token_ids[0, :1])
             graph.inputs.positions.fill_(pos_base)
             graph.inputs.hidden.copy_(target_hidden[hidden_base : hidden_base + 1])
@@ -602,10 +693,16 @@ class DFlyProposer:
                 pin_memory=torch.device(self.device).type == "cuda",
             )
         self._late_host.copy_(graph.confidence, non_blocking=True)
-        event = torch.cuda.Event()
+        event = getattr(self, "_late_event", None)
+        if event is None:
+            event = torch.cuda.Event()
+            self._late_event = event
         event.record()
-        for token_graph in graph.token_graphs:
-            token_graph.replay()
+        if graph.all_tokens_graph is not None:
+            graph.all_tokens_graph.replay()
+        else:
+            for token_graph in graph.token_graphs:
+                token_graph.replay()
         self.late = (event, self._late_host)
         self.deferred = ((0,), graph.proposed)
         return [[0] * (QUERY_WIDTH - 1)]

@@ -172,15 +172,39 @@ class _W8Linear(UnquantizedLinearMethod):
 
     def apply(self, layer, x, bias=None):
         n, k = layer._hy4_w8_shape
-        result = project(
-            x.reshape(-1, k),
-            layer.weight,
-            n,
-            k,
-            self.group_size,
-            cuda_unpack=self.cuda_unpack,
-            fused_finish=self.fused_finish,
-        )
+        x_2d = x.reshape(-1, k)
+        conf_gate = getattr(layer, "_hy4_conf_gate", None)
+        if (
+            conf_gate is not None
+            and x_2d.is_cuda
+            and x_2d.dtype == torch.float16
+            and x_2d.shape[0] == 1
+        ):
+            conf_logits, slot_idx, logit_thresh = conf_gate
+            load_hy4_sm70_operator("w8_projection_cond")
+            x_c = x_2d.contiguous()
+            if x_c.storage_offset() % 8 != 0:
+                x_c = x_c.clone()
+            result = torch.ops.hy4_sm70.w8_projection_cond(
+                x_c,
+                layer.weight,
+                n,
+                self.group_size,
+                0,
+                conf_logits,
+                slot_idx,
+                logit_thresh,
+            )
+        else:
+            result = project(
+                x_2d,
+                layer.weight,
+                n,
+                k,
+                self.group_size,
+                cuda_unpack=self.cuda_unpack,
+                fused_finish=self.fused_finish,
+            )
         result = result.view(*x.shape[:-1], n)
         return result if bias is None else result + bias
 

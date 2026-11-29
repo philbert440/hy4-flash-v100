@@ -226,6 +226,69 @@ __global__ void finish(const float* partial, Output* output, int count, int spli
   output[idx] = static_cast<Output>(sum);
 }
 
+template <bool SplitK, int GroupSize>
+__global__ void __launch_bounds__(128) w8_project_cond(
+    const half* input, const uint8_t* packed, half* output, float* partial,
+    int m, int n, int k,
+    const half* conf_logits, int slot_idx, float logit_thresh) {
+#pragma unroll
+  for (int j = 0; j <= 4; ++j) {
+    if (j <= slot_idx && __half2float(__ldg(conf_logits + j)) < logit_thresh) {
+      return;
+    }
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int quad = (lane >> 2) & 3;
+  const int tile = blockIdx.x * 4 + quad;
+  const int col_tiles = padded_n(n) / 8;
+  const int split = blockIdx.y * 4 + warp;
+  const int chunks = k / 16;
+  const int splits = SplitK ? gridDim.y * 4 : 4;
+  const int begin = chunks * split / splits;
+  const int end = chunks * (split + 1) / splits;
+  float acc[1][8] = {};
+  warp_project<1, false, false, GroupSize>(
+      input, packed, m, n, k, min(tile, col_tiles - 1), begin, end, end - begin, acc);
+  __shared__ float red[4][8][32];
+  if (tile < col_tiles) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      red[warp][acc_row(i, lane)][quad * 8 + acc_col(i, lane)] = acc[0][i];
+    }
+  }
+  __syncthreads();
+  const int local_col = threadIdx.x & 31;
+  const int col = blockIdx.x * 32 + local_col;
+  if (col >= n) return;
+  for (int row = warp; row < m; row += 4) {
+    float sum = red[0][row][local_col] + red[1][row][local_col]
+              + red[2][row][local_col] + red[3][row][local_col];
+    const int offset = row * n + col;
+    if constexpr (!SplitK) {
+      output[offset] = static_cast<half>(sum);
+    } else {
+      partial[blockIdx.y * m * n + offset] = sum;
+    }
+  }
+}
+
+__global__ void finish_cond(
+    const float* partial, half* output, int count, int splits,
+    const half* conf_logits, int slot_idx, float logit_thresh) {
+#pragma unroll
+  for (int j = 0; j <= 4; ++j) {
+    if (j <= slot_idx && __half2float(__ldg(conf_logits + j)) < logit_thresh) {
+      return;
+    }
+  }
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count) return;
+  float sum = partial[idx];
+  for (int s = 1; s < splits; ++s) sum += partial[s * count + idx];
+  output[idx] = static_cast<half>(sum);
+}
+
 // 1-pass coalesced unpack matching w8.unpack() bit-for-bit.
 template <int GroupSize>
 __global__ void unpack_groups(
@@ -304,6 +367,171 @@ at::Tensor unpack_fp16_meta(
     return at::empty({packed.size(0), n, k}, packed.options().dtype(at::kHalf));
   }
   return at::empty({n, k}, packed.options().dtype(at::kHalf));
+}
+
+// Coalesced streaming m=1 W8 LM-head tile argmax (1 warp = 1 tile of 8 rows,
+// 32 lanes read 32 consecutive uint4s = 512 contiguous bytes per warp load).
+// Optional GPU-side confidence early exit: if conf_logits != nullptr and any
+// conf_logits[0..slot_idx] < logit_thresh, returns immediately in ~1.5 us.
+template <int GroupSize>
+__global__ void __launch_bounds__(128) w8_head_tile_max_m1(
+    const half* __restrict__ input, const uint8_t* __restrict__ packed,
+    float* __restrict__ tile_vals, int32_t* __restrict__ tile_cols,
+    int n, int valid_n, int k,
+    const half* __restrict__ conf_logits, int slot_idx, float logit_thresh) {
+  if (conf_logits != nullptr) {
+#pragma unroll
+    for (int j = 0; j <= 4; ++j) {
+      if (j <= slot_idx && __half2float(__ldg(conf_logits + j)) < logit_thresh) {
+        return;
+      }
+    }
+  }
+  extern __shared__ half sx[];
+  auto* sx4 = reinterpret_cast<uint4*>(sx);
+  const auto* x4 = reinterpret_cast<const uint4*>(input);
+  const int k8 = k >> 3;
+  for (int i = threadIdx.x; i < k8; i += 128) {
+    sx4[i] = x4[i];
+  }
+  __syncthreads();
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int tile = blockIdx.x * 4 + warp;
+  const int num_tiles = padded_n(n) >> 3;
+  if (tile >= num_tiles) return;
+
+  const int r = lane & 7;
+  const int sub = lane >> 3;  // 0..3 -> 4 consecutive chunks = 512B coalesced
+  const int num_chunks = k >> 4;
+  const int num_groups = groups(k, GroupSize);
+  constexpr int group_chunks = GroupSize / 16;  // 8 for g128, 4 for g64
+
+  const auto* w_u4 = reinterpret_cast<const uint4*>(packed) + static_cast<int64_t>(tile) * num_chunks * 8;
+  const auto* scales =
+      reinterpret_cast<const uint16_t*>(packed + static_cast<int64_t>(padded_n(n)) * k) +
+      static_cast<int64_t>(tile) * num_groups * 8;
+
+  float acc = 0.0f;
+  for (int g = 0; g < num_groups; ++g) {
+    const float sc = __half2float(__ushort_as_half(__ldg(scales + g * 8 + r)));
+    float g_acc = 0.0f;
+#pragma unroll
+    for (int c_off = 0; c_off < group_chunks; c_off += 4) {
+      const int c = g * group_chunks + c_off + sub;
+      const uint4 raw = __ldcs(w_u4 + c * 8 + r);
+      const uint4 xv0 = sx4[c * 2];
+      const uint4 xv1 = sx4[c * 2 + 1];
+      const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+      const uint32_t xh[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t w = words[j];
+        const uint32_t a = __byte_perm(w, 0x64646464u, 0x4140);
+        const uint32_t b = __byte_perm(w, 0x64646464u, 0x4342);
+        uint32_t d0, d1;
+        asm("sub.f16x2 %0, %1, %2;" : "=r"(d0) : "r"(a), "r"(0x64806480));
+        asm("sub.f16x2 %0, %1, %2;" : "=r"(d1) : "r"(b), "r"(0x64806480));
+        const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&d0));
+        const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&d1));
+        const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xh[2 * j]));
+        const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xh[2 * j + 1]));
+        g_acc = fmaf(w0.x, x0.x, g_acc);
+        g_acc = fmaf(w0.y, x0.y, g_acc);
+        g_acc = fmaf(w1.x, x1.x, g_acc);
+        g_acc = fmaf(w1.y, x1.y, g_acc);
+      }
+    }
+    acc = fmaf(g_acc, sc, acc);
+  }
+
+  acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+
+  const int col = tile * 8 + r;
+  float best_v = col < valid_n ? acc : -INFINITY;
+  int best_c = col < valid_n ? col : valid_n;
+#pragma unroll
+  for (int off = 4; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+    const int oc = __shfl_xor_sync(0xffffffffu, best_c, off);
+    if (ov > best_v || (ov == best_v && oc < best_c)) {
+      best_v = ov;
+      best_c = oc;
+    }
+  }
+  if (lane == 0) {
+    tile_vals[tile] = best_v;
+    tile_cols[tile] = best_c;
+  }
+}
+
+__global__ void w8_head_reduce_top1_cond(
+    const float* tile_vals, const int32_t* tile_cols, float* out_pair,
+    int tiles, int vocab_start,
+    const half* __restrict__ conf_logits, int slot_idx, float logit_thresh) {
+  if (conf_logits != nullptr) {
+#pragma unroll
+    for (int j = 0; j <= 4; ++j) {
+      if (j <= slot_idx && __half2float(__ldg(conf_logits + j)) < logit_thresh) {
+        if (threadIdx.x == 0) {
+          out_pair[blockIdx.x * 2 + 0] = 0.0f;
+          out_pair[blockIdx.x * 2 + 1] = 0.0f;
+        }
+        return;
+      }
+    }
+  }
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float v = -INFINITY;
+  int c = 0x7fffffff;
+  const float* rv = tile_vals + row * tiles;
+  const int32_t* rc = tile_cols + row * tiles;
+  for (int i = tid; i < tiles; i += blockDim.x) {
+    const float iv = rv[i];
+    const int ic = rc[i];
+    if (iv > v || (iv == v && ic < c)) {
+      v = iv;
+      c = ic;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+    const int oc = __shfl_xor_sync(0xffffffffu, c, off);
+    if (ov > v || (ov == v && oc < c)) {
+      v = ov;
+      c = oc;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int sc[8];
+  if (lane == 0) {
+    sv[warp] = v;
+    sc[warp] = c;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    v = lane < 8 ? sv[lane] : -INFINITY;
+    c = lane < 8 ? sc[lane] : 0x7fffffff;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+      const int oc = __shfl_xor_sync(0xffffffffu, c, off);
+      if (ov > v || (ov == v && oc < c)) {
+        v = ov;
+        c = oc;
+      }
+    }
+    if (lane == 0) {
+      out_pair[row * 2 + 0] = v;
+      out_pair[row * 2 + 1] = static_cast<float>(vocab_start + c);
+    }
+  }
 }
 
 // Fused W8 LM-head tile argmax + 1-CTA final reduction -> [m, 2] FP32 (val, global_idx).
@@ -427,23 +655,100 @@ at::Tensor head_top1_pair_group(
               "Unsupported Hy4 W8 head top1 pair");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
-  const int tiles = (static_cast<int>(valid_n) + 31) / 32;
-  auto tile_vals = at::empty({m, tiles}, x.options().dtype(at::kFloat));
-  auto tile_cols = at::empty({m, tiles}, x.options().dtype(at::kInt));
   auto out_pair = at::empty({m, 2}, x.options().dtype(at::kFloat));
-  w8_head_tile_max<GroupSize><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+  if (m == 1 && k <= 16384 && (k % GroupSize == 0)) {
+    const int num_tiles = padded_n(static_cast<int>(n)) >> 3;
+    const int blocks = (num_tiles + 3) / 4;
+    auto tile_vals = at::empty({1, num_tiles}, x.options().dtype(at::kFloat));
+    auto tile_cols = at::empty({1, num_tiles}, x.options().dtype(at::kInt));
+    w8_head_tile_max_m1<GroupSize><<<dim3(blocks, 1, 1), 128, static_cast<size_t>(k) * sizeof(half), stream>>>(
+        reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
+        w.const_data_ptr<uint8_t>(),
+        tile_vals.mutable_data_ptr<float>(),
+        tile_cols.mutable_data_ptr<int32_t>(),
+        static_cast<int>(n), static_cast<int>(valid_n), k,
+        nullptr, 0, -INFINITY);
+    w8_head_reduce_top1<<<1, 256, 0, stream>>>(
+        tile_vals.const_data_ptr<float>(),
+        tile_cols.const_data_ptr<int32_t>(),
+        out_pair.mutable_data_ptr<float>(),
+        num_tiles, static_cast<int>(vocab_start));
+  } else {
+    const int tiles = (static_cast<int>(valid_n) + 31) / 32;
+    auto tile_vals = at::empty({m, tiles}, x.options().dtype(at::kFloat));
+    auto tile_cols = at::empty({m, tiles}, x.options().dtype(at::kInt));
+    w8_head_tile_max<GroupSize><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+        reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
+        w.const_data_ptr<uint8_t>(),
+        tile_vals.mutable_data_ptr<float>(),
+        tile_cols.mutable_data_ptr<int32_t>(),
+        m, static_cast<int>(n), static_cast<int>(valid_n), k);
+    w8_head_reduce_top1<<<m, 256, 0, stream>>>(
+        tile_vals.const_data_ptr<float>(),
+        tile_cols.const_data_ptr<int32_t>(),
+        out_pair.mutable_data_ptr<float>(),
+        tiles, static_cast<int>(vocab_start));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out_pair;
+}
+
+template <int GroupSize>
+at::Tensor head_top1_pair_cond_group(
+    const at::Tensor& x, const at::Tensor& w, int64_t n, int64_t valid_n, int64_t vocab_start,
+    const at::Tensor& conf_logits, int64_t slot_idx, double logit_thresh) {
+  TORCH_CHECK(x.dim() == 2 && x.size(0) == 1);
+  const int k = x.size(1);
+  TORCH_CHECK(x.is_cuda() && x.device() == w.device() &&
+              x.scalar_type() == at::kHalf && w.scalar_type() == at::kByte &&
+              x.is_contiguous() && w.is_contiguous() &&
+              conf_logits.is_cuda() && conf_logits.scalar_type() == at::kHalf &&
+              conf_logits.is_contiguous() && conf_logits.numel() > slot_idx &&
+              slot_idx >= 0 && slot_idx <= 4 &&
+              k > 0 && k <= 16384 && (k % GroupSize == 0) &&
+              w.numel() == matrix_bytes(n, k, GroupSize),
+              "Unsupported Hy4 W8 conditional head top1 pair");
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int num_tiles = padded_n(static_cast<int>(n)) >> 3;
+  const int blocks = (num_tiles + 3) / 4;
+  auto tile_vals = at::empty({1, num_tiles}, x.options().dtype(at::kFloat));
+  auto tile_cols = at::empty({1, num_tiles}, x.options().dtype(at::kInt));
+  auto out_pair = at::empty({1, 2}, x.options().dtype(at::kFloat));
+  const auto* cptr = reinterpret_cast<const half*>(conf_logits.const_data_ptr<at::Half>());
+  const float thresh = static_cast<float>(logit_thresh);
+  w8_head_tile_max_m1<GroupSize><<<dim3(blocks, 1, 1), 128, static_cast<size_t>(k) * sizeof(half), stream>>>(
       reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
       w.const_data_ptr<uint8_t>(),
       tile_vals.mutable_data_ptr<float>(),
       tile_cols.mutable_data_ptr<int32_t>(),
-      m, static_cast<int>(n), static_cast<int>(valid_n), k);
-  w8_head_reduce_top1<<<m, 256, 0, stream>>>(
+      static_cast<int>(n), static_cast<int>(valid_n), k,
+      cptr, static_cast<int>(slot_idx), thresh);
+  w8_head_reduce_top1_cond<<<1, 256, 0, stream>>>(
       tile_vals.const_data_ptr<float>(),
       tile_cols.const_data_ptr<int32_t>(),
       out_pair.mutable_data_ptr<float>(),
-      tiles, static_cast<int>(vocab_start));
+      num_tiles, static_cast<int>(vocab_start),
+      cptr, static_cast<int>(slot_idx), thresh);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out_pair;
+}
+
+at::Tensor head_top1_pair_cond(
+    const at::Tensor& x, const at::Tensor& w, int64_t n, int64_t valid_n,
+    int64_t group_size, int64_t vocab_start,
+    const at::Tensor& conf_logits, int64_t slot_idx, double logit_thresh) {
+  switch (group_size) {
+    case 64: return head_top1_pair_cond_group<64>(x, w, n, valid_n, vocab_start, conf_logits, slot_idx, logit_thresh);
+    case 128: return head_top1_pair_cond_group<128>(x, w, n, valid_n, vocab_start, conf_logits, slot_idx, logit_thresh);
+    default: TORCH_CHECK(false, "Unsupported Hy4 W8 head group size");
+  }
+}
+
+at::Tensor head_top1_pair_cond_meta(
+    const at::Tensor& x, const at::Tensor&, int64_t, int64_t, int64_t, int64_t,
+    const at::Tensor&, int64_t, double) {
+  return at::empty({x.size(0), 2}, x.options().dtype(at::kFloat));
 }
 
 at::Tensor head_top1_pair(
@@ -565,6 +870,275 @@ at::Tensor projection_meta_grouped(
   return projection_meta(x, w, n, splits, fused_finish);
 }
 
+template <int GroupSize>
+at::Tensor projection_cond_group(
+    const at::Tensor& x, const at::Tensor& w, int64_t n, int64_t override_splits,
+    const at::Tensor& conf_logits, int64_t slot_idx, double logit_thresh) {
+  TORCH_CHECK(x.dim() == 2 && x.size(0) == 1);
+  const int m = 1;
+  const int k = static_cast<int>(x.size(1));
+  TORCH_CHECK(x.is_cuda() && x.device() == w.device() &&
+              x.scalar_type() == at::kHalf && w.scalar_type() == at::kByte &&
+              x.is_contiguous() && w.is_contiguous() &&
+              conf_logits.is_cuda() && conf_logits.scalar_type() == at::kHalf &&
+              conf_logits.is_contiguous() && conf_logits.numel() > slot_idx &&
+              slot_idx >= 0 && slot_idx <= 4 &&
+              k > 0 && k % 16 == 0 && w.numel() == matrix_bytes(n, k, GroupSize));
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto out = at::empty({1, n}, x.options().dtype(at::kHalf));
+  const auto* in = reinterpret_cast<const half*>(x.const_data_ptr<at::Half>());
+  const auto* packed = w.const_data_ptr<uint8_t>();
+  auto* result = reinterpret_cast<half*>(out.mutable_data_ptr<at::Half>());
+  const auto* cptr = reinterpret_cast<const half*>(conf_logits.const_data_ptr<at::Half>());
+  const float thresh = static_cast<float>(logit_thresh);
+  const int tiles = (static_cast<int>(n) + 31) / 32;
+  int splits = static_cast<int>(override_splits);
+  if (splits == 0) {
+    if (k >= 1536 || (k >= 1024 && tiles < 80)) splits = 8;
+    else splits = k >= 512 ? 4 : 1;
+  }
+  if (splits > 1) {
+    const int count = static_cast<int>(n);
+    auto scratch = at::empty({splits, count}, x.options().dtype(at::kFloat));
+    auto* partial = scratch.mutable_data_ptr<float>();
+    w8_project_cond<true, GroupSize><<<dim3(tiles, splits, 1), 128, 0, stream>>>(
+        in, packed, result, partial, m, static_cast<int>(n), k,
+        cptr, static_cast<int>(slot_idx), thresh);
+    finish_cond<<<(count + 127) / 128, 128, 0, stream>>>(
+        partial, result, count, splits, cptr, static_cast<int>(slot_idx), thresh);
+  } else {
+    w8_project_cond<false, GroupSize><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+        in, packed, result, nullptr, m, static_cast<int>(n), k,
+        cptr, static_cast<int>(slot_idx), thresh);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+at::Tensor projection_cond(
+    const at::Tensor& x, const at::Tensor& w, int64_t n, int64_t group_size,
+    int64_t override_splits, const at::Tensor& conf_logits, int64_t slot_idx, double logit_thresh) {
+  switch (group_size) {
+    case 32: return projection_cond_group<32>(x, w, n, override_splits, conf_logits, slot_idx, logit_thresh);
+    case 64: return projection_cond_group<64>(x, w, n, override_splits, conf_logits, slot_idx, logit_thresh);
+    case 128: return projection_cond_group<128>(x, w, n, override_splits, conf_logits, slot_idx, logit_thresh);
+    default: TORCH_CHECK(false, "Unsupported Hy4 W8 group size");
+  }
+}
+
+at::Tensor projection_cond_meta(
+    const at::Tensor& x, const at::Tensor&, int64_t n, int64_t, int64_t,
+    const at::Tensor&, int64_t, double) {
+  return at::empty({x.size(0), n}, x.options().dtype(at::kHalf));
+}
+
+constexpr int kMaxDflyLayers = 16;
+struct DflyStagePtrs {
+  const int32_t* src_slots[kMaxDflyLayers];
+  int32_t* dst_slots[kMaxDflyLayers];
+  const int32_t* src_counts[kMaxDflyLayers];
+  int32_t* dst_counts[kMaxDflyLayers];
+};
+
+template <typename TokenT>
+__global__ void dfly_stage_c1_kernel(
+    const TokenT* __restrict__ sampled_row,
+    const half* __restrict__ target_hidden,
+    int64_t* __restrict__ out_anchor,
+    int64_t* __restrict__ out_position,
+    half* __restrict__ out_hidden,
+    DflyStagePtrs ptrs,
+    int w, int vocab_size, int num_drafts,
+    int64_t pos_base, int hidden_base, int snap_base,
+    int hidden_size, int local_width) {
+  __shared__ int s_accepted;
+  if (threadIdx.x == 0) {
+    int acc = 0;
+    if (w > 1 && num_drafts > 0) {
+      int cnt = 0;
+      for (int i = 0; i < w; ++i) {
+        const int64_t v = static_cast<int64_t>(sampled_row[i]);
+        if (v != -1 && v < vocab_size) {
+          ++cnt;
+        }
+      }
+      acc = cnt - 1;
+      if (acc < 0) acc = 0;
+      if (acc > num_drafts) acc = num_drafts;
+    }
+    s_accepted = acc;
+    if (blockIdx.x == 0) {
+      out_anchor[0] = static_cast<int64_t>(sampled_row[acc]);
+      out_position[0] = pos_base + acc;
+    }
+  }
+  __syncthreads();
+  const int acc = s_accepted;
+  if (blockIdx.x == 0) {
+    const half* src = target_hidden + static_cast<int64_t>(hidden_base + acc) * hidden_size;
+    if ((hidden_size & 7) == 0) {
+      const auto* s4 = reinterpret_cast<const uint4*>(src);
+      auto* d4 = reinterpret_cast<uint4*>(out_hidden);
+      const int n4 = hidden_size >> 3;
+      for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        d4[i] = s4[i];
+      }
+    } else {
+      for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        out_hidden[i] = src[i];
+      }
+    }
+  } else {
+    const int layer = blockIdx.x - 1;
+    const int sidx = snap_base + acc;
+    if (threadIdx.x == 0) {
+      ptrs.dst_counts[layer][0] = ptrs.src_counts[layer][sidx];
+    }
+    const int32_t* src = ptrs.src_slots[layer] + static_cast<int64_t>(sidx) * local_width;
+    int32_t* dst = ptrs.dst_slots[layer];
+    if ((local_width & 3) == 0) {
+      const auto* s4 = reinterpret_cast<const uint4*>(src);
+      auto* d4 = reinterpret_cast<uint4*>(dst);
+      const int n4 = local_width >> 2;
+      for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        d4[i] = s4[i];
+      }
+    } else {
+      for (int i = threadIdx.x; i < local_width; i += blockDim.x) {
+        dst[i] = src[i];
+      }
+    }
+  }
+}
+
+void dfly_stage_c1_inputs(
+    const at::Tensor& sampled_row,
+    const at::Tensor& target_hidden,
+    const at::Tensor& out_anchor,
+    const at::Tensor& out_position,
+    const at::Tensor& out_hidden,
+    const std::vector<at::Tensor>& src_slots,
+    const std::vector<at::Tensor>& dst_slots,
+    const std::vector<at::Tensor>& src_counts,
+    const std::vector<at::Tensor>& dst_counts,
+    int64_t vocab_size, int64_t num_drafts,
+    int64_t pos_base, int64_t hidden_base, int64_t snap_base) {
+  const int num_layers = static_cast<int>(src_slots.size());
+  TORCH_CHECK(num_layers > 0 && num_layers <= kMaxDflyLayers &&
+              dst_slots.size() == src_slots.size() &&
+              src_counts.size() == src_slots.size() &&
+              dst_counts.size() == src_slots.size());
+  TORCH_CHECK(sampled_row.dim() == 1 && sampled_row.is_contiguous() &&
+              target_hidden.dim() == 2 && target_hidden.is_contiguous() &&
+              target_hidden.scalar_type() == at::kHalf &&
+              out_hidden.dim() == 2 && out_hidden.is_contiguous() &&
+              out_hidden.scalar_type() == at::kHalf &&
+              out_anchor.scalar_type() == at::kLong &&
+              out_position.scalar_type() == at::kLong);
+  const int hidden_size = static_cast<int>(target_hidden.size(1));
+  const int local_width = static_cast<int>(dst_slots[0].size(1));
+  DflyStagePtrs ptrs{};
+  for (int i = 0; i < num_layers; ++i) {
+    TORCH_CHECK(src_slots[i].is_contiguous() && dst_slots[i].is_contiguous() &&
+                src_slots[i].size(1) == local_width && dst_slots[i].size(1) == local_width &&
+                src_slots[i].scalar_type() == at::kInt && dst_slots[i].scalar_type() == at::kInt &&
+                src_counts[i].is_contiguous() && dst_counts[i].is_contiguous() &&
+                src_counts[i].scalar_type() == at::kInt && dst_counts[i].scalar_type() == at::kInt);
+    ptrs.src_slots[i] = src_slots[i].const_data_ptr<int32_t>();
+    ptrs.dst_slots[i] = dst_slots[i].mutable_data_ptr<int32_t>();
+    ptrs.src_counts[i] = src_counts[i].const_data_ptr<int32_t>();
+    ptrs.dst_counts[i] = dst_counts[i].mutable_data_ptr<int32_t>();
+  }
+  const c10::cuda::CUDAGuard guard(target_hidden.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int w = static_cast<int>(sampled_row.size(0));
+  const dim3 grid(1 + num_layers, 1, 1);
+  if (sampled_row.scalar_type() == at::kInt) {
+    dfly_stage_c1_kernel<int32_t><<<grid, 256, 0, stream>>>(
+        sampled_row.const_data_ptr<int32_t>(),
+        reinterpret_cast<const half*>(target_hidden.const_data_ptr<at::Half>()),
+        out_anchor.mutable_data_ptr<int64_t>(),
+        out_position.mutable_data_ptr<int64_t>(),
+        reinterpret_cast<half*>(out_hidden.mutable_data_ptr<at::Half>()),
+        ptrs, w, static_cast<int>(vocab_size), static_cast<int>(num_drafts),
+        pos_base, static_cast<int>(hidden_base), static_cast<int>(snap_base),
+        hidden_size, local_width);
+  } else if (sampled_row.scalar_type() == at::kLong) {
+    dfly_stage_c1_kernel<int64_t><<<grid, 256, 0, stream>>>(
+        sampled_row.const_data_ptr<int64_t>(),
+        reinterpret_cast<const half*>(target_hidden.const_data_ptr<at::Half>()),
+        out_anchor.mutable_data_ptr<int64_t>(),
+        out_position.mutable_data_ptr<int64_t>(),
+        reinterpret_cast<half*>(out_hidden.mutable_data_ptr<at::Half>()),
+        ptrs, w, static_cast<int>(vocab_size), static_cast<int>(num_drafts),
+        pos_base, static_cast<int>(hidden_base), static_cast<int>(snap_base),
+        hidden_size, local_width);
+  } else {
+    TORCH_CHECK(false, "Unsupported sampled_row dtype");
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+constexpr int kMaxTailLayers = 32;
+struct TailReconcilePtrs {
+  float* dst_tails[kMaxTailLayers];
+  const int32_t* block_tables[kMaxTailLayers];
+  int64_t bt_row_stride[kMaxTailLayers];
+  int64_t dst_block_stride[kMaxTailLayers];
+};
+
+__global__ void hy4_reconcile_tails_kernel(
+    TailReconcilePtrs ptrs,
+    const float* __restrict__ src_packed,
+    int req_idx, int src_offset, int dst_offset, int count,
+    int src_rows, int tail_width) {
+  const int layer = blockIdx.x;
+  const int64_t ring = static_cast<int64_t>(
+      ptrs.block_tables[layer][static_cast<int64_t>(req_idx) * ptrs.bt_row_stride[layer]]);
+  float* dst = ptrs.dst_tails[layer] + ring * ptrs.dst_block_stride[layer] +
+               static_cast<int64_t>(dst_offset) * tail_width;
+  const float* src = src_packed +
+                     (static_cast<int64_t>(layer) * src_rows + src_offset) * tail_width;
+  const int total = count * tail_width;
+  for (int i = threadIdx.x; i < total; i += blockDim.x) {
+    dst[i] = src[i];
+  }
+}
+
+void hy4_reconcile_tails(
+    const std::vector<at::Tensor>& dst_tails,
+    const std::vector<at::Tensor>& block_tables,
+    const at::Tensor& src_packed,
+    int64_t req_idx, int64_t src_offset, int64_t dst_offset, int64_t count) {
+  const int num_layers = static_cast<int>(dst_tails.size());
+  TORCH_CHECK(num_layers > 0 && num_layers <= kMaxTailLayers &&
+              block_tables.size() == dst_tails.size());
+  TORCH_CHECK(src_packed.dim() == 3 && src_packed.is_contiguous() &&
+              src_packed.scalar_type() == at::kFloat &&
+              src_packed.size(0) == num_layers && count > 0);
+  const int src_rows = static_cast<int>(src_packed.size(1));
+  const int tail_width = static_cast<int>(src_packed.size(2));
+  TailReconcilePtrs ptrs{};
+  for (int i = 0; i < num_layers; ++i) {
+    TORCH_CHECK(dst_tails[i].dim() == 3 && dst_tails[i].scalar_type() == at::kFloat &&
+                dst_tails[i].stride(1) == tail_width && dst_tails[i].stride(2) == 1 &&
+                block_tables[i].dim() == 2 && block_tables[i].scalar_type() == at::kInt);
+    ptrs.dst_tails[i] = dst_tails[i].mutable_data_ptr<float>();
+    ptrs.dst_block_stride[i] = dst_tails[i].stride(0);
+    ptrs.block_tables[i] = block_tables[i].const_data_ptr<int32_t>();
+    ptrs.bt_row_stride[i] = block_tables[i].stride(0);
+  }
+  const c10::cuda::CUDAGuard guard(src_packed.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  hy4_reconcile_tails_kernel<<<dim3(num_layers, 1, 1), 128, 0, stream>>>(
+      ptrs, src_packed.const_data_ptr<float>(),
+      static_cast<int>(req_idx), static_cast<int>(src_offset),
+      static_cast<int>(dst_offset), static_cast<int>(count),
+      src_rows, tail_width);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
@@ -574,6 +1148,9 @@ TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
   m.def("w8_head_top1_pair(Tensor x, Tensor packed, int n, int valid_n, int group_size, int vocab_start) -> Tensor");
   m.impl("w8_head_top1_pair", c10::DispatchKey::CUDA, &head_top1_pair);
   m.impl("w8_head_top1_pair", c10::DispatchKey::Meta, &head_top1_pair_meta);
+  m.def("w8_head_top1_pair_cond(Tensor x, Tensor packed, int n, int valid_n, int group_size, int vocab_start, Tensor conf_logits, int slot_idx, float logit_thresh) -> Tensor");
+  m.impl("w8_head_top1_pair_cond", c10::DispatchKey::CUDA, &head_top1_pair_cond);
+  m.impl("w8_head_top1_pair_cond", c10::DispatchKey::Meta, &head_top1_pair_cond_meta);
   m.def("w8_pack_fp16(Tensor weight) -> Tensor");
   m.impl("w8_pack_fp16", c10::DispatchKey::CUDA, &pack_fp16_group<128>);
   m.def("w8_unpack_fp16(Tensor packed, int n, int k, int group_size=128) -> Tensor");
@@ -587,4 +1164,11 @@ TORCH_LIBRARY_FRAGMENT(hy4_sm70, m) {
   m.def("w8_projection_grouped(Tensor x, Tensor packed, int n, int group_size, int splits=0, bool fused_finish=False) -> Tensor");
   m.impl("w8_projection_grouped", c10::DispatchKey::CUDA, &projection_grouped);
   m.impl("w8_projection_grouped", c10::DispatchKey::Meta, &projection_meta_grouped);
+  m.def("w8_projection_cond(Tensor x, Tensor packed, int n, int group_size, int splits, Tensor conf_logits, int slot_idx, float logit_thresh) -> Tensor");
+  m.impl("w8_projection_cond", c10::DispatchKey::CUDA, &projection_cond);
+  m.impl("w8_projection_cond", c10::DispatchKey::Meta, &projection_cond_meta);
+  m.def("dfly_stage_c1_inputs(Tensor sampled_row, Tensor target_hidden, Tensor(a!) out_anchor, Tensor(b!) out_position, Tensor(c!) out_hidden, Tensor[] src_slots, Tensor(d!)[] dst_slots, Tensor[] src_counts, Tensor(e!)[] dst_counts, int vocab_size, int num_drafts, int pos_base, int hidden_base, int snap_base) -> ()");
+  m.impl("dfly_stage_c1_inputs", c10::DispatchKey::CUDA, &dfly_stage_c1_inputs);
+  m.def("hy4_reconcile_tails(Tensor(a!)[] dst_tails, Tensor[] block_tables, Tensor src_packed, int req_idx, int src_offset, int dst_offset, int count) -> ()");
+  m.impl("hy4_reconcile_tails", c10::DispatchKey::CUDA, &hy4_reconcile_tails);
 }

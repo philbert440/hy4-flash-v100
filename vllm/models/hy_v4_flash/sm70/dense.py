@@ -168,6 +168,21 @@ class W8StorageHead(FP16StorageHead):
         valid_n = n - self.shard_indices.num_org_vocab_padding
         if valid_n <= 0:
             return None
+        conf_gate = getattr(self, "_hy4_conf_gate", None)
+        if conf_gate is not None and rows == 1:
+            conf_logits, slot_idx, logit_thresh = conf_gate
+            load_hy4_sm70_operator("w8_head_top1_pair_cond")
+            return torch.ops.hy4_sm70.w8_head_top1_pair_cond(
+                x_2d,
+                self.packed_head,
+                n,
+                valid_n,
+                self.w8_group_size,
+                self.shard_indices.org_vocab_start_index,
+                conf_logits,
+                slot_idx,
+                logit_thresh,
+            )
         return torch.ops.hy4_sm70.w8_head_top1_pair(
             x_2d,
             self.packed_head,

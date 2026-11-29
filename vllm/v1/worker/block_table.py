@@ -186,6 +186,29 @@ class BlockTable:
         self._mark_dirty(src)
         self._mark_dirty(tgt)
 
+    def compute_slot_mapping_c1_cpu(self, positions_np: np.ndarray) -> bool:
+        n = len(positions_np)
+        if (
+            n == 0
+            or n > 8
+            or self.device.type == "cpu"
+            or not self._slot_mapping_pad_initialized
+            or self.pcp_world_size * self.dcp_world_size != 1
+        ):
+            return False
+        bs = self.block_size
+        blk_ids = self.block_table.np[0, positions_np // bs]
+        slots = blk_ids.astype(np.int64) * bs + (positions_np % bs)
+        self.slot_mapping.np[:n] = slots
+        prev = self._slot_mapping_last_num_tokens
+        copy_n = n
+        if prev > n:
+            self.slot_mapping.np[n:prev] = PAD_SLOT_ID
+            copy_n = prev
+        self.slot_mapping.copy_to_gpu(copy_n)
+        self._slot_mapping_last_num_tokens = n
+        return True
+
     def compute_slot_mapping(
         self,
         num_reqs: int,

@@ -5363,56 +5363,91 @@ class GPUModelRunner(
         if profile_inputs:
             profile_block_commit_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
-        # Get request indices.
-        # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
+        c1_fast_cpu = (
+            num_reqs == 1
+            and total_num_scheduled_tokens <= 8
+            and not self.use_async_scheduling
+            and not self.uses_mrope
+            and self.uses_xdrope_dim == 0
+            and not self.enable_prompt_embeds
+        )
         profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
-        req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
+        if c1_fast_cpu:
+            c1_n = total_num_scheduled_tokens
+            c1_cache = getattr(self, "_hy4_c1_cpu_cache", None)
+            if c1_cache is None:
+                c1_cache = {}
+                self._hy4_c1_cpu_cache = c1_cache
+            cached_c1 = c1_cache.get(c1_n)
+            if cached_c1 is None:
+                cached_c1 = (
+                    np.zeros(c1_n, dtype=np.int32),
+                    np.array([c1_n], dtype=np.int32),
+                    np.zeros(c1_n, dtype=np.int64),
+                )
+                c1_cache[c1_n] = cached_c1
+            req_indices, cu_num_tokens, req_indices_i64 = cached_c1
+            self.query_pos.np[:c1_n] = self.arange_np[:c1_n]
+            pos0 = int(self.input_batch.num_computed_tokens_cpu[0])
+            positions_np = pos0 + self.arange_np[:c1_n]
+            self._current_positions_cpu_sidecar = positions_np.astype(np.int64, copy=False)
+            self._current_req_indices_cpu_sidecar = req_indices_i64
+            if profile_inputs:
+                profile_cpu_index_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
+            profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
+            self.input_ids.np[:c1_n] = self.input_batch.token_ids_cpu[
+                0, pos0 : pos0 + c1_n
+            ]
+        else:
+            # Get request indices.
+            # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
+            req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
 
-        # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
-        # self.query_pos.np[:10]: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-        cu_num_tokens = self._get_cumsum_and_arange(
-            num_scheduled_tokens, self.query_pos.np
-        )
+            # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
+            # self.query_pos.np[:10]: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+            cu_num_tokens = self._get_cumsum_and_arange(
+                num_scheduled_tokens, self.query_pos.np
+            )
 
-        # Get positions.
-        positions_np = (
-            self.input_batch.num_computed_tokens_cpu[req_indices]
-            + self.query_pos.np[: cu_num_tokens[-1]]
-        )
-        self._current_positions_cpu_sidecar = positions_np.astype(np.int64, copy=True)
-        self._current_req_indices_cpu_sidecar = req_indices.astype(np.int64, copy=True)
+            # Get positions.
+            positions_np = (
+                self.input_batch.num_computed_tokens_cpu[req_indices]
+                + self.query_pos.np[: cu_num_tokens[-1]]
+            )
+            self._current_positions_cpu_sidecar = positions_np.astype(np.int64, copy=True)
+            self._current_req_indices_cpu_sidecar = req_indices.astype(np.int64, copy=True)
 
-        # Calculate M-RoPE positions.
-        # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
-        if self.uses_mrope:
-            self._calc_mrope_positions(scheduler_output)
+            # Calculate M-RoPE positions.
+            # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
+            if self.uses_mrope:
+                self._calc_mrope_positions(scheduler_output)
 
-        # Calculate XD-RoPE positions.
-        # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
-        if self.uses_xdrope_dim > 0:
-            self._calc_xdrope_positions(scheduler_output)
+            # Calculate XD-RoPE positions.
+            # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
+            if self.uses_xdrope_dim > 0:
+                self._calc_xdrope_positions(scheduler_output)
 
-        # Get token indices.
-        # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-        # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
-        # where M is the max_model_len.
-        token_indices = (
-            positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-        )
-        token_indices_tensor = torch.from_numpy(token_indices)
-        if profile_inputs:
-            profile_cpu_index_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
+            # Get token indices.
+            # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+            # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
+            # where M is the max_model_len.
+            token_indices = (
+                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            )
+            token_indices_tensor = torch.from_numpy(token_indices)
+            if profile_inputs:
+                profile_cpu_index_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
-        # NOTE(woosuk): We use torch.index_select instead of np.take here
-        # because torch.index_select is much faster than np.take for large
-        # tensors.
-        profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
-        torch.index_select(
-            self.input_batch.token_ids_cpu_tensor.flatten(),
-            0,
-            token_indices_tensor,
-            out=self.input_ids.cpu[:total_num_scheduled_tokens],
-        )
+            # NOTE(woosuk): We use torch.index_select instead of np.take here
+            # because torch.index_select is much faster than np.take for large
+            # tensors.
+            profile_stage_t0 = time.perf_counter() if profile_inputs else 0.0
+            torch.index_select(
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                token_indices_tensor,
+                out=self.input_ids.cpu[:total_num_scheduled_tokens],
+            )
         if self.enable_prompt_embeds:
             is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
             torch.index_select(
@@ -5515,7 +5550,7 @@ class GPUModelRunner(
             self.spec_state_slot_selectors.np[num_reqs:].fill(1)
             self._copy_buffer_to_gpu(self.num_accepted_tokens)
             self._copy_buffer_to_gpu(self.spec_state_slot_selectors)
-        else:
+        elif self._has_mamba_or_gdn_builders():
             self.num_accepted_tokens.np.fill(1)
             self.num_accepted_tokens.gpu.fill_(1)
             self.spec_state_slot_selectors.np.fill(1)
@@ -5613,29 +5648,65 @@ class GPUModelRunner(
         if profile_inputs:
             profile_num_computed_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
 
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        self._copy_buffer_to_gpu(self.req_indices, total_num_scheduled_tokens)
-        req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
-
-        self._copy_buffer_to_gpu(self.query_pos, total_num_scheduled_tokens)
-        self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        self._copy_buffer_to_gpu(self.num_scheduled_tokens, num_reqs)
-        num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        if profile_inputs:
-            profile_req_copy_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
-
-        profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
-        self.positions[:total_num_scheduled_tokens] = (
-            self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-            + self.query_pos.gpu[:total_num_scheduled_tokens]
+        c1_fast_pos = (
+            num_reqs == 1
+            and total_num_scheduled_tokens <= 8
+            and not self.use_async_scheduling
+            and not self.use_async_spec_decode
+            and not self._input_transfer.active
+            and self._ddtree_parent_metadata is None
+            and not self.uses_mrope
+            and self.uses_xdrope_dim == 0
+            and self.dcp_world_size == 1
+            and self.parallel_config.prefill_context_parallel_size == 1
+            and self.device.type == "cuda"
         )
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-        )
-        self.seq_lens[num_reqs:].fill_(0)
-        if profile_inputs:
-            profile_positions_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
+        if c1_fast_pos:
+            profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
+            c1_pos_cpu = getattr(self, "_hy4_c1_pos_cpu", None)
+            if c1_pos_cpu is None:
+                c1_pos_cpu = torch.empty(8, dtype=torch.int64, pin_memory=True)
+                self._hy4_c1_pos_cpu = c1_pos_cpu
+                self._hy4_c1_pos_np = c1_pos_cpu.numpy()
+                c1_sl_cpu = torch.empty(1, dtype=torch.int32, pin_memory=True)
+                self._hy4_c1_sl_cpu = c1_sl_cpu
+                self._hy4_c1_sl_np = c1_sl_cpu.numpy()
+            self._hy4_c1_pos_np[:total_num_scheduled_tokens] = positions_np
+            self.positions[:total_num_scheduled_tokens].copy_(
+                c1_pos_cpu[:total_num_scheduled_tokens], non_blocking=True
+            )
+            self._hy4_c1_sl_np[0] = int(self.optimistic_seq_lens_cpu[0])
+            self.seq_lens[:1].copy_(self._hy4_c1_sl_cpu, non_blocking=True)
+            if getattr(self, "_hy4_last_seq_lens_num_reqs", 2) > 1:
+                self.seq_lens[1:].fill_(0)
+            self._hy4_last_seq_lens_num_reqs = 1
+            if profile_inputs:
+                profile_positions_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
+        else:
+            profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
+            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+            self._copy_buffer_to_gpu(self.req_indices, total_num_scheduled_tokens)
+            req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
+
+            self._copy_buffer_to_gpu(self.query_pos, total_num_scheduled_tokens)
+            self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+            self._copy_buffer_to_gpu(self.num_scheduled_tokens, num_reqs)
+            num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
+            if profile_inputs:
+                profile_req_copy_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
+
+            profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
+            self.positions[:total_num_scheduled_tokens] = (
+                self.num_computed_tokens[req_indices_gpu].to(torch.int64)
+                + self.query_pos.gpu[:total_num_scheduled_tokens]
+            )
+            self.seq_lens[:num_reqs] = (
+                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+            )
+            self.seq_lens[num_reqs:].fill_(0)
+            self._hy4_last_seq_lens_num_reqs = num_reqs
+            if profile_inputs:
+                profile_positions_ms = (time.perf_counter() - profile_inner_t0) * 1000.0
 
         profile_inner_t0 = time.perf_counter() if profile_inputs else 0.0
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
@@ -5650,14 +5721,22 @@ class GPUModelRunner(
             if is_circular:
                 # QSA derives ring slots from logical positions in its own
                 # metadata builder. Generic mapping would index beyond the
-                # ring's single block-table column.
-                block_table.slot_mapping.gpu.fill_(PAD_SLOT_ID)
+                # ring's single block-table column. Nothing writes non-PAD
+                # slots here, so initialize once.
+                inited = getattr(self, "_hy4_circular_slot_inited", None)
+                if inited is None:
+                    inited = set()
+                    self._hy4_circular_slot_inited = inited
+                if group_id not in inited:
+                    block_table.slot_mapping.gpu.fill_(PAD_SLOT_ID)
+                    inited.add(group_id)
                 continue
-            block_table.compute_slot_mapping(
-                num_reqs,
-                self.query_start_loc.gpu[: num_reqs + 1],
-                self.positions[:total_num_scheduled_tokens],
-            )
+            if not (c1_fast_pos and block_table.compute_slot_mapping_c1_cpu(positions_np)):
+                block_table.compute_slot_mapping(
+                    num_reqs,
+                    self.query_start_loc.gpu[: num_reqs + 1],
+                    self.positions[:total_num_scheduled_tokens],
+                )
         if profile_inputs:
             profile_slot_mapping_inner_ms = (
                 time.perf_counter() - profile_inner_t0
@@ -5753,9 +5832,10 @@ class GPUModelRunner(
             logits_indices = spec_decode_metadata.logits_indices
             num_sampled_tokens = num_draft_tokens + 1
             # For DECODE only cuda graph of some attention backends (e.g., GDN).
-            self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
-            self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
-            self._copy_buffer_to_gpu(self.num_decode_draft_tokens)
+            if self._has_mamba_or_gdn_builders():
+                self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
+                self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
+                self._copy_buffer_to_gpu(self.num_decode_draft_tokens)
         if profile_inputs:
             profile_spec_metadata_ms = (time.perf_counter() - profile_stage_t0) * 1000.0
 
@@ -5856,7 +5936,7 @@ class GPUModelRunner(
         else:
             max_seq_len = self.optimistic_seq_lens_cpu.numpy()[:num_reqs].max().item()
 
-        if use_spec_decode:
+        if use_spec_decode and self._has_mamba_or_gdn_builders():
             self.num_accepted_tokens.np[:num_reqs] = (
                 self.input_batch.num_accepted_tokens_cpu[:num_reqs]
             )
@@ -5885,7 +5965,8 @@ class GPUModelRunner(
 
             # Fill unused block table entries with NULL_BLOCK_ID (null block)
             # for CUDAGraph padding. Block 0 is reserved for padding.
-            blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
+            if num_reqs < num_reqs_padded:
+                blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
             return blk_table_tensor
 
         assert slot_mappings is not None
@@ -6527,6 +6608,37 @@ class GPUModelRunner(
         #                            206, 207, 208]
         # target_logits_indices:    [  0,   1,   2,   5,   6,   9]
         # bonus_logits_indices:     [  3,   4,   7,   8,  10]
+
+        # Fast C1 decode path: reuse cached device index tensors & zero-copy draft slice.
+        if len(num_draft_tokens) == 1:
+            d = int(num_draft_tokens[0])
+            tot = int(cu_num_scheduled_tokens[0])
+            if tot == d + 1 and d >= 0:
+                cache = getattr(self, "_hy4_c1_spec_meta_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._hy4_c1_spec_meta_cache = cache
+                cached = cache.get(d)
+                if cached is None:
+                    cached = (
+                        torch.tensor([d], dtype=torch.int32, device=self.device),
+                        torch.tensor([d + 1], dtype=torch.int32, device=self.device),
+                        torch.arange(d + 1, dtype=torch.int32, device=self.device),
+                        torch.arange(d, dtype=torch.int32, device=self.device),
+                        torch.tensor([d], dtype=torch.int32, device=self.device),
+                    )
+                    cache[d] = cached
+                cu_d, cu_s, log_i, targ_i, bon_i = cached
+                draft_ids = self.input_ids.gpu[1 : d + 1]
+                return SpecDecodeMetadata(
+                    draft_token_ids=draft_ids,
+                    num_draft_tokens=[d],
+                    cu_num_draft_tokens=cu_d,
+                    cu_num_sampled_tokens=cu_s,
+                    target_logits_indices=targ_i,
+                    bonus_logits_indices=bon_i,
+                    logits_indices=log_i,
+                )
 
         # Compute the logits indices.
         # [4, 1, 3, 1, 2]
@@ -7828,6 +7940,18 @@ class GPUModelRunner(
             logger.info_once("V4.1 TP-local greedy verification enabled")
             return SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None)
 
+        if logits is None and self._can_use_hy4_dfly_greedy_verify(
+            scheduler_output, spec_decode_metadata
+        ):
+            from vllm.models.deepseek_v41.greedy_head import verify_top_tokens
+
+            top_tokens = self.model.get_dfly_top_tokens(sample_hidden_states)
+            sampled = verify_top_tokens(
+                top_tokens, spec_decode_metadata, self.model_config.get_vocab_size()
+            )
+            logger.info_once("Hy4 DFly2 TP-local greedy verification enabled")
+            return SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None)
+
         spec_config = self.speculative_config
         ddtree_payloads = scheduler_output.scheduled_ddtree_payloads or {}
         ddtree_tree_candidate = (
@@ -8338,6 +8462,64 @@ class GPUModelRunner(
                 "sample_output", payload, diagnostics=self._diagnostics
             )
         return sampler_output
+
+    def _has_mamba_or_gdn_builders(self) -> bool:
+        cached = getattr(self, "_hy4_has_mamba_or_gdn", None)
+        if cached is not None:
+            return cached
+        found = any(
+            isinstance(
+                ag.get_metadata_builder(0),
+                (Mamba2AttentionMetadataBuilder, GDNAttentionMetadataBuilder),
+            )
+            for grp in self.attn_groups
+            for ag in grp
+        )
+        self._hy4_has_mamba_or_gdn = found
+        return found
+
+    def _can_use_hy4_dfly_greedy_verify(
+        self,
+        scheduler_output: "SchedulerOutput",
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> bool:
+        config = self.speculative_config
+        if not (
+            config is not None
+            and config.method == "dfly"
+            and spec_decode_metadata is not None
+            and len(spec_decode_metadata.num_draft_tokens) == self.input_batch.num_reqs
+            and spec_decode_metadata.max_spec_len <= 5
+            and self.input_batch.num_reqs >= 1
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (7, 0)
+            and not self.broadcast_pp_output
+            and not self.is_pooling_model
+            and not scheduler_output.has_structured_output_requests
+            and not self.rejection_sampler.synthetic_mode
+            and self.rejection_sampler._sampling_policy.dynamic_tail_size == 0
+            and not any(
+                self.rejection_sampler._trace.value(flag)
+                for flag in (
+                    "alignment",
+                    "corruption",
+                    "draft_logits",
+                    "rejection_profile",
+                )
+            )
+            and hasattr(self.model, "get_dfly_top_tokens")
+        ):
+            return False
+        sm = self.input_batch.sampling_metadata
+        return bool(
+            sm.all_greedy
+            and sm.max_num_logprobs is None
+            and not sm.logprob_token_ids
+            and sm.no_penalties
+            and sm.allowed_token_ids_mask is None
+            and not sm.bad_words_token_ids
+            and self._non_argmax_logits_processors_inactive(sm)
+        )
 
     def _can_use_v41_greedy_top_tokens(
         self,
@@ -9141,7 +9323,8 @@ class GPUModelRunner(
 
             # Fill unused with -1. Needed for reshape_and_cache in full cuda
             # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
-            slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
+            if num_tokens_unpadded < num_tokens_padded:
+                slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
 
             return slot_mapping
 
@@ -9779,7 +9962,15 @@ class GPUModelRunner(
                         kv_connector_output,
                     )
 
-                sample_hidden_states = hidden_states[logits_indices]
+                if (
+                    spec_decode_metadata is not None
+                    and num_reqs == 1
+                    and len(spec_decode_metadata.num_draft_tokens) == 1
+                    and num_tokens_unpadded == spec_decode_metadata.num_draft_tokens[0] + 1
+                ):
+                    sample_hidden_states = hidden_states[:num_tokens_unpadded]
+                else:
+                    sample_hidden_states = hidden_states[logits_indices]
                 mtp_logits_start = self._step_profiler.start(mtp_profile_events)
                 if (
                     self._can_use_greedy_token_fastpath(
@@ -9789,6 +9980,9 @@ class GPUModelRunner(
                         scheduler_output, spec_decode_metadata
                     )
                     or self._can_use_v41_greedy_top_tokens(
+                        scheduler_output, spec_decode_metadata
+                    )
+                    or self._can_use_hy4_dfly_greedy_verify(
                         scheduler_output, spec_decode_metadata
                     )
                     or self._can_use_ddtree_greedy_top_tokens(
