@@ -323,8 +323,133 @@ Result alloc_bridge(const at::Tensor& residual,
           at::empty(residual.sizes(), residual.options())};
 }
 
+
+static unsigned int* get_hc_arrived_buf(int dev, cudaStream_t stream, bool& ready) {
+  static unsigned int* bufs[16] = {nullptr};
+  const int idx = dev & 15;
+  if (bufs[idx] == nullptr) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (stream != nullptr &&
+        cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+        cap != cudaStreamCaptureStatusNone) {
+      ready = false;
+      return nullptr;
+    }
+    unsigned int* ptr = nullptr;
+    C10_CUDA_CHECK(cudaMalloc(&ptr, 32 * sizeof(unsigned int)));
+    C10_CUDA_CHECK(cudaMemset(ptr, 0, 32 * sizeof(unsigned int)));
+    bufs[idx] = ptr;
+  }
+  ready = true;
+  return bufs[idx];
+}
+
+// Zero-spin fused slice + mix + rms for rows <= 8: 32 CTAs x 384 threads per row
+// (1 CTA per 3 chunks = 384 cols), 1 atomicAdd arrival, last CTA runs mix_and_rms<384>.
+// Bit-exact match to hy4_bridge_slice + hy4_bridge_mix<true, 384>.
+template <bool HasPrevious>
+__global__ void __launch_bounds__(384, 3)
+hy4_bridge_fused_rms_32(Bridge p, unsigned int* __restrict__ arrived) {
+  constexpr int kGridX = 32;
+  constexpr int kChunksPerBlock = kChunks / kGridX;  // 3
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;  // 0..11
+  const int row = blockIdx.y;
+  const int local_chunk = tid >> 7;   // 0..2
+  const int local_tid = tid & 127;    // 0..127
+  const int chunk = blockIdx.x * kChunksPerBlock + local_chunk;
+  const int col = chunk * 128 + local_tid;
+  const int idx = row * kWidth + col;
+
+  __shared__ volatile float scratch[kFields][12];
+  float x = __half2float(p.residual[idx]);
+  if constexpr (HasPrevious) {
+    const float y = __half2float(p.previous[row * kHidden + (col % kHidden)]);
+    const float g = p.previous_post[row * kChannels + col / kHidden];
+    const half rounded = __float2half_rn(__fadd_rn(x, __fmul_rn(g, y)));
+    x = __half2float(rounded);
+  }
+  p.updated[idx] = __float2half_rn(x);
+  float products[kFields];
+  products[0] = __fmul_rn(x, x);
+#pragma unroll
+  for (int field = 1; field < kFields; ++field) {
+    products[field] = __fmul_rn(x, __ldg(p.weight + (field - 1) * kWidth + col));
+  }
+  __syncwarp();
+#pragma unroll
+  for (int field = 0; field < kFields; ++field) {
+    products[field] = warp_sum(products[field]);
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int field = 0; field < kFields; ++field) {
+      scratch[field][warp] = products[field];
+    }
+  }
+  __syncthreads();
+  if (tid < kFields * kChunksPerBlock) {
+    const int field = tid / kChunksPerBlock;
+    const int lc = tid % kChunksPerBlock;
+    const int w0 = lc * 4;
+    const float total = scratch[field][w0] + scratch[field][w0 + 1]
+                      + scratch[field][w0 + 2] + scratch[field][w0 + 3];
+    p.partial[(field * p.rows + row) * kChunks + blockIdx.x * kChunksPerBlock + lc] = total;
+  }
+
+  __threadfence();
+  __syncthreads();
+  __shared__ bool is_last;
+  if (tid == 0) {
+    is_last = ((atomicAdd(arrived + row, 1u) & (kGridX - 1u)) == (kGridX - 1u));
+  }
+  __syncthreads();
+  if (!is_last) return;
+
+  for (int field = warp; field < kFields; field += 12) {
+    const float* values = p.partial + (field * p.rows + row) * kChunks;
+    float total = 0.f;
+#pragma unroll
+    for (int part = 0; part < kChunks; part += 32) {
+      total += __ldcg(values + part + lane);
+    }
+    __syncwarp();
+    total = warp_sum(total);
+    if (lane == 0) scratch[field][0] = total;
+  }
+  __syncthreads();
+  __shared__ volatile float mix_scratch[kFields][4];
+  const float rms = rsqrtf(scratch[0][0] / kWidth + p.norm_eps);
+  if (tid < kChannels) {
+    const float g = gate(scratch[1 + kChannels + tid][0], rms, p.scale[1],
+                         p.base[kChannels + tid]);
+    p.post[row * kChannels + tid] =
+        __fadd_rn(__fmul_rn(p.magnitude, g), p.hc_eps);
+    mix_scratch[tid + 1][1] =
+        gate(scratch[tid + 1][0], rms, p.scale[0], p.base[tid]) + p.hc_eps;
+  }
+  __syncthreads();
+  mix_and_rms<384>(p, row, mix_scratch);
+}
+
 template <bool HasPrevious, bool Normalize>
 void launch(Bridge p, int sms, bool split_big_mix) {
+  if constexpr (Normalize) {
+    const char* disable_fused = std::getenv("HY4_NO_BRIDGE_FUSED");
+    if ((!disable_fused || disable_fused[0] == '0') && p.rows <= 8) {
+      int dev = 0;
+      C10_CUDA_CHECK(cudaGetDevice(&dev));
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      bool ready = false;
+      unsigned int* arrived = get_hc_arrived_buf(dev, stream, ready);
+      if (ready && arrived != nullptr) {
+        hy4_bridge_fused_rms_32<HasPrevious><<<dim3(32, p.rows), 384, 0, stream>>>(p, arrived);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
+    }
+  }
   if (split_big_mix) {
     constexpr int kMixThreads = Normalize ? kHidden / 8 : kThreads;
     constexpr int kTiles = Normalize ? 1 : kHidden / kThreads;

@@ -915,13 +915,12 @@ class HYV4FlashAttention(HYV4FlashMLA):
         if (
             self.indexer is None
             and self.dcp_group is None
-            and not self._capture_dfly
             and ak is not None
         ):
             swa_key = (
                 "_hy4_vswa",
-                id(main.block_table),
-                id(active_slots),
+                main.block_table.data_ptr(),
+                active_slots.data_ptr(),
                 id(lengths),
                 local_width,
                 page,

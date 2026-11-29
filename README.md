@@ -4,13 +4,13 @@
 GPUs, with the `fast15` launch profile. It runs our
 [Hy4-flash-W4A16-AWQ](https://huggingface.co/philbert440/Hy4-flash-W4A16-AWQ) checkpoint, which ships the shared
 expert's int8 packs inside the checkpoint, as well as any checkpoint using the same AWQ-g32 layout with a separate
-shared-expert cache. One request decodes at 111.1 tok/s plain and 167.7 tok/s with the built-in DFly2 drafter on 96
-real prompts, a 32K prompt reaches its first token in 8.04 s, and DCP=2 serves the full 1M-token (1,048,576) window
+shared-expert cache. One request decodes at 113.7 tok/s plain and 171.3 tok/s with the built-in DFly2 drafter on 96
+real prompts, a 32K prompt reaches its first token in 8.03 s, and DCP=2 serves the full 1M-token (1,048,576) window
 with 5/5 needle retrieval.
 
 - Recipe: [HY4-V100.md](HY4-V100.md)
 - Prebuilt SM70 wheel and shared-expert cache tools:
-  [release `hy4-fast15-20261129.1`](https://github.com/philbert440/hy4-flash-v100/releases/tag/hy4-fast15-20261129.1)
+  [release `hy4-fast15-20261129.2`](https://github.com/philbert440/hy4-flash-v100/releases/tag/hy4-fast15-20261129.2)
 - Model page with measurements: https://philtompkins.com/models/hy4-flash
 - Upstream engine: https://github.com/1CatAI/1Cat-vLLM
 
@@ -21,7 +21,7 @@ with 5/5 needle retrieval.
 | Upstream | 1Cat-vLLM `main` @ [`1fa9c438bc6e593dbfdd9430b23012a82023bed8`](https://github.com/1CatAI/1Cat-vLLM/commit/1fa9c438bc6e593dbfdd9430b23012a82023bed8) (2026-11-19) |
 | Hy4-flash support | Leonccaa's port from [ReVolta](https://github.com/Leonccaa/ReVolta) `v0.2.0rc13`, 47 commits applied as one |
 | This engine | the `fast14` speed work, shared-expert cache & sidecar loader, `fast15` prefill/DFly2/DCP work, `hy_v4` `tool_choice` enforcement, startup optimizations, and DFly2 decode host/kernel work |
-| Tags | `hy4-fast14-20261124`, `hy4-fast14-20261124b`, `hy4-fast14-20261125`, `hy4-fast15-20261128`, `hy4-fast15-20261129`, `hy4-fast15-20261129.1` |
+| Tags | `hy4-fast14-20261124`, `hy4-fast14-20261124b`, `hy4-fast14-20261125`, `hy4-fast15-20261128`, `hy4-fast15-20261129`, `hy4-fast15-20261129.1`, `hy4-fast15-20261129.2` |
 
 The history builds cleanly from the upstream base:
 
@@ -35,6 +35,11 @@ The history builds cleanly from the upstream base:
    - `hy_v4` tool parser enforcement of `tool_choice="required"` and named function `tool_choice` via `StructuralTag` grammar;
    - faster SM70 startup (mmap AWQ weight load, batched `awq_sm70_compact_prep_batched` GPU prep, transparent hugepage Engram pinning) plus +9.7K–19.4K extra KV cache tokens;
    - DFly2 decode host-gap & kernel optimization (coalesced `m=1` W8 LM head, GPU-side confidence early-exit in a single `all_tokens_graph`, fused `dfly_stage_c1_inputs` and `hy4_reconcile_tails` CUDA kernels, TP-local greedy DFly2 verification, and C1 worker prep fast paths): 149.2 → 157.2 tok/s on 96 real prompts with identical 1.659 acceptance.
+
+8. `hy4-fast15-20261129.1`:
+   - Consolidated SM70 MoE entry (`hy4_moe_entry`, bit-exact zero-split-K router + latent-down W8 GEMM + fused epilogue/top16), fused W8 split-K finish + TP4 push RMSNorm (`boundary_ar_finish_norm` on all 42 `o_proj` and 41 `routed_expert_up_proj` boundaries), fused FP8-MLA cache writes inside `hy4_prep_norms` for DFly2 verify & draft, and shared SWA verification slots: 107.3 → 111.1 tok/s plain C1 and 157.2 → 167.7 tok/s DFly2 C1.
+9. `hy4-fast15-20261129.2`:
+   - Plain C1 greedy LM head fastpath (`get_top_tokens` → `w8_head_tile_max_m1` + `cross_device_top1_argmax`, leaving `compute_logits` untouched for logprobs and non-greedy sampling), non-cooperative bit-exact `attn_merge_v_gate` (eliminating 42–47 `cudaLaunchCooperativeKernel` + `grid.sync()` launches), fused 1-kernel `m=1` `hy4_moe_entry` (eliminating 41 epilogue launches), zero-spin 32-CTA `hy4_bridge_fused_rms_32` (eliminating 84 bridge slice launches), O(1) `WidePlan` routing for `m=2..4` + fast `m=1` path in `experts4` MoE, and `data_ptr()`-keyed SWA verification slot caching across all 30 SWA layers: **111.1 → 113.7 tok/s plain C1** and **167.7 → 171.3 tok/s DFly2 C1** (96 real prompts) with 100% byte-identical 2,560-position forced-token parity (`0.041` KL / `95.0%` top-1 vs BF16) and identical `1.659` DFly2 acceptance.
 
 Every speed path sits behind its own environment switch. `VLLM_HY4_PROFILE=reference` turns them all off and
 `VLLM_HY4_PROFILE=fast15` turns on the measured set (`fast14` remains available). See `vllm/models/hy_v4_flash/profile.py`.
@@ -51,5 +56,3 @@ Every speed path sits behind its own environment switch. `VLLM_HY4_PROFILE=refer
   non-expert files established by leoncca's checkpoint. This repo contains no weights. The release's shared-expert
   cache is quantized from those weights, so it is also under the Tencent Hy License; the release includes the licence
   text and a NOTICE.
-8. `hy4-fast15-20261129.1`:
-   - Consolidated SM70 MoE entry (`hy4_moe_entry`, bit-exact zero-split-K router + latent-down W8 GEMM + fused epilogue/top16), fused W8 split-K finish + TP4 push RMSNorm (`boundary_ar_finish_norm` on all 42 `o_proj` and 41 `routed_expert_up_proj` boundaries), fused FP8-MLA cache writes inside `hy4_prep_norms` for DFly2 verify & draft, and shared SWA verification slots: **107.3 → 111.1 tok/s plain C1** (+3.8 tok/s) and **157.2 → 167.7 tok/s DFly2 C1** (+10.5 tok/s on 96 real prompts) with 100% byte-identical 2,560-position forced-token parity (`0.041` KL / `95.0%` top-1 vs BF16) and identical `1.659` DFly2 acceptance.

@@ -108,6 +108,7 @@ struct FusedScratch {
   int counter_cap = 0;
   float* partial = nullptr;
   int64_t partial_cap = 0;
+  unsigned int* moe_tickets = nullptr;
 };
 
 FusedScratch& get_fused_scratch(int device_idx, int need_tiles, int64_t need_floats,
@@ -139,6 +140,14 @@ FusedScratch& get_fused_scratch(int device_idx, int need_tiles, int64_t need_flo
     if (s.partial) cudaFree(s.partial);
     C10_CUDA_CHECK(cudaMalloc(&s.partial, static_cast<size_t>(new_cap) * sizeof(float)));
     s.partial_cap = new_cap;
+  }
+  if (s.moe_tickets == nullptr) {
+    if (capturing) {
+      ready = false;
+      return s;
+    }
+    C10_CUDA_CHECK(cudaMalloc(&s.moe_tickets, 128 * sizeof(unsigned int)));
+    C10_CUDA_CHECK(cudaMemset(s.moe_tickets, 0, 128 * sizeof(unsigned int)));
   }
   ready = true;
   return s;
@@ -1138,6 +1147,215 @@ __global__ void __launch_bounds__(512) hy4_moe_entry_epilogue_kernel(
   }
 }
 
+
+// Fused 1-kernel MoE entry for M=1: union SMEM keeps SHARED=4112 B, REG=48!
+// Latent CTAs finish latent_out via modulo-8 arrival tickets; last of 128 router CTAs
+// computes bit-exact top-16 in 128 threads. Zero epilogue kernel launch!
+__global__ void __launch_bounds__(128) hy4_moe_entry_m1_fused_kernel(
+    const half* __restrict__ input,
+    const uint8_t* __restrict__ latent_packed,
+    const half* __restrict__ router_weight,
+    const float* __restrict__ bias,
+    float* __restrict__ latent_partial,
+    float* __restrict__ router_partial,
+    unsigned int* __restrict__ tickets,
+    half* __restrict__ latent_out,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ topk_ids,
+    int latent_n, int k, bool renorm, float scale) {
+  constexpr int kExperts = 512;
+  constexpr int kTopK = 16;
+  union SharedBuf {
+    float red[4][8][32];
+    struct {
+      float s_logits[kExperts];
+      uint64_t candidates[16 * kTopK];
+    } rt;
+  };
+  __shared__ SharedBuf smem;
+
+  const int latent_tiles = (latent_n + 31) / 32;
+  const int split = blockIdx.y;
+  const int splits_y = gridDim.y;
+  if (blockIdx.x < latent_tiles) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int quad = (lane >> 2) & 3;
+    const int tile = blockIdx.x * 4 + quad;
+    const int col_tiles = padded_n(latent_n) / 8;
+    const int wsplit = split * 4 + warp;
+    const int chunks = k / 16;
+    const int total_splits = splits_y * 4;
+    const int begin = chunks * wsplit / total_splits;
+    const int end = chunks * (wsplit + 1) / total_splits;
+    float acc[1][8] = {};
+    warp_project<1, false, false, 128>(
+        input, latent_packed, 1, latent_n, k, min(tile, col_tiles - 1), begin, end, end - begin, acc);
+    if (tile < col_tiles) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        smem.red[warp][acc_row(i, lane)][quad * 8 + acc_col(i, lane)] = acc[0][i];
+      }
+    }
+    __syncthreads();
+    const int local_col = threadIdx.x & 31;
+    const int col = blockIdx.x * 32 + local_col;
+    if (warp == 0 && col < latent_n) {
+      const float sum = smem.red[0][0][local_col] + smem.red[1][0][local_col]
+                      + smem.red[2][0][local_col] + smem.red[3][0][local_col];
+      latent_partial[split * latent_n + col] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ bool is_last;
+    if (threadIdx.x == 0) {
+      is_last = ((atomicAdd(tickets + blockIdx.x, 1u) & 7u) == 7u);
+    }
+    __syncthreads();
+    if (is_last && warp == 0 && col < latent_n) {
+      float total = __ldcg(latent_partial + col);
+#pragma unroll
+      for (int s = 1; s < 8; ++s) {
+        total += __ldcg(latent_partial + s * latent_n + col);
+      }
+      latent_out[col] = static_cast<half>(total);
+    }
+    return;
+  }
+
+  struct alignas(8) Half4 { half2 lo; half2 hi; };
+  const int rblock = (blockIdx.x - latent_tiles) * splits_y + split;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int expert = rblock * 4 + warp;
+  const auto* w4 = reinterpret_cast<const Half4*>(router_weight) +
+                   static_cast<int64_t>(expert) * (k / 4);
+  const auto* x2 = reinterpret_cast<const half2*>(input);
+  float sum = 0.0f;
+  for (int i = lane; i < k / 4; i += 32) {
+    const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(w4 + i));
+    const float2 wlo = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+    const float2 whi = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+    const float2 xlo = __half22float2(__ldg(x2 + 2 * i));
+    const float2 xhi = __half22float2(__ldg(x2 + 2 * i + 1));
+    sum = fmaf(wlo.x, xlo.x, sum);
+    sum = fmaf(wlo.y, xlo.y, sum);
+    sum = fmaf(whi.x, xhi.x, sum);
+    sum = fmaf(whi.y, xhi.y, sum);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, off);
+  }
+  if (lane == 0) {
+    router_partial[expert] = sum;
+  }
+  __threadfence();
+  __syncthreads();
+  __shared__ bool r_last;
+  if (threadIdx.x == 0) {
+    r_last = ((atomicAdd(tickets + latent_tiles, 1u) & 127u) == 127u);
+  }
+  __syncthreads();
+  if (!r_last) return;
+
+  __shared__ bool group_valid;
+  auto tile = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
+  bool any_bad = false;
+  uint64_t keys[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int e = (warp + c * 4) * 32 + lane;
+    const float raw = __ldcg(router_partial + e);
+    smem.rt.s_logits[e] = raw;
+    const float corrected = hy4_sigmoid_f(raw) + __ldg(bias + e);
+    if (!(corrected > -0x1.fffffep126f) || !isfinite(corrected)) any_bad = true;
+    keys[c] = isfinite(raw) ? hy4_rank_key(corrected, e) : 0;
+  }
+  if (__syncthreads_or(any_bad)) {
+    if (threadIdx.x == 0) {
+      float first = -CUDART_INF_F, second = -CUDART_INF_F;
+      for (int i = 0; i < kExperts; ++i) {
+        const float val = hy4_sigmoid_f(smem.rt.s_logits[i]) + __ldg(bias + i);
+        if (val > first) { second = first; first = val; }
+        else if (val > second) { second = val; }
+      }
+      group_valid = first + second > -CUDART_INF_F;
+    }
+    __syncthreads();
+    if (!group_valid) {
+      if (threadIdx.x < kTopK) {
+        topk_weights[threadIdx.x] = 1.f / kTopK;
+        topk_ids[threadIdx.x] = threadIdx.x;
+      }
+      return;
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    uint64_t key = keys[c];
+#pragma unroll
+    for (int width = 2; width <= 32; width *= 2) {
+#pragma unroll
+      for (int step = width / 2; step; step /= 2) {
+        key = hy4_select_partner(key, step, ((lane & width) == 0) == ((lane & step) == 0));
+      }
+    }
+    if (lane < kTopK) smem.rt.candidates[(warp + c * 4) * kTopK + lane] = key;
+  }
+  __syncthreads();
+  for (int p = warp; p < 8; p += 4) {
+    const int g0 = p * 2;
+    uint64_t key = lane < kTopK ? smem.rt.candidates[g0 * kTopK + lane]
+                                : smem.rt.candidates[(g0 + 1) * kTopK + 31 - lane];
+#pragma unroll
+    for (int step = kTopK; step; step /= 2) {
+      key = hy4_select_partner(key, step, (lane & step) == 0);
+    }
+    if (lane < kTopK) smem.rt.candidates[g0 * kTopK + lane] = key;
+  }
+  __syncthreads();
+  {
+    const int g0 = warp * 4;
+    uint64_t key = lane < kTopK ? smem.rt.candidates[g0 * kTopK + lane]
+                                : smem.rt.candidates[(g0 + 2) * kTopK + 31 - lane];
+#pragma unroll
+    for (int step = kTopK; step; step /= 2) {
+      key = hy4_select_partner(key, step, (lane & step) == 0);
+    }
+    if (lane < kTopK) smem.rt.candidates[g0 * kTopK + lane] = key;
+  }
+  __syncthreads();
+  if (warp < 2) {
+    const int g0 = warp * 8;
+    uint64_t key = lane < kTopK ? smem.rt.candidates[g0 * kTopK + lane]
+                                : smem.rt.candidates[(g0 + 4) * kTopK + 31 - lane];
+#pragma unroll
+    for (int step = kTopK; step; step /= 2) {
+      key = hy4_select_partner(key, step, (lane & step) == 0);
+    }
+    if (lane < kTopK) smem.rt.candidates[g0 * kTopK + lane] = key;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    uint64_t key = lane < kTopK ? smem.rt.candidates[0 * kTopK + lane]
+                                : smem.rt.candidates[8 * kTopK + 31 - lane];
+#pragma unroll
+    for (int step = kTopK; step; step /= 2) {
+      key = hy4_select_partner(key, step, (lane & step) == 0);
+    }
+    const int idx = key == 0 ? 0 : kExperts - 1 - (key & (kExperts - 1));
+    const float unbiased = lane < kTopK ? hy4_sigmoid_f(smem.rt.s_logits[idx]) : 0.f;
+    if (renorm) {
+      scale /= 1e-20f + cooperative_groups::reduce(tile, unbiased, cooperative_groups::plus<float>());
+    }
+    if (lane < kTopK) {
+      topk_ids[lane] = idx;
+      topk_weights[lane] = unbiased * scale;
+    }
+  }
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry(
     const at::Tensor& x, const at::Tensor& latent_w8, const at::Tensor& router_w,
     const at::Tensor& bias, int64_t latent_n, bool renorm, double scale) {
@@ -1167,6 +1385,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry(
   auto* lp = latent_partial.mutable_data_ptr<float>();
   auto* rp = router_partial.mutable_data_ptr<float>();
   const dim3 grid1(latent_tiles + 16, splits, 1);
+  const char* fused_env = std::getenv("HY4_MOE_ENTRY_FUSED");
+  if (m == 1 && (!fused_env || fused_env[0] != '0')) {
+    bool ready = false;
+    FusedScratch& fs = get_fused_scratch(x.device().index(), 128, 128, stream, ready);
+    if (ready && fs.moe_tickets != nullptr && latent_tiles < 127) {
+      hy4_moe_entry_m1_fused_kernel<<<grid1, 128, 0, stream>>>(
+          xptr, lwptr, rwptr, bias.const_data_ptr<float>(), lp, rp, fs.moe_tickets,
+          reinterpret_cast<half*>(latent_out.mutable_data_ptr<at::Half>()),
+          topk_weights.mutable_data_ptr<float>(),
+          topk_ids.mutable_data_ptr<int32_t>(),
+          static_cast<int>(latent_n), k, renorm, static_cast<float>(scale));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return {latent_out, topk_weights, topk_ids};
+    }
+  }
   switch (m) {
     case 1: hy4_moe_entry_gemm_kernel<1><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;
     case 2: hy4_moe_entry_gemm_kernel<2><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, static_cast<int>(latent_n), k); break;

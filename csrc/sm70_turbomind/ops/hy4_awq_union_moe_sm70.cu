@@ -962,6 +962,31 @@ __device__ __forceinline__ bool fold_pack(const int32_t* __restrict__ ids,
       threadIdx.x < kFusedTiles2) {
     counters[threadIdx.x] = 0;
   }
+  if (tokens == 1) {
+    const int t = threadIdx.x;
+    if (t < kTopK) {
+      int id = __ldg(ids + t);
+      if (id < 0 || id >= kExperts) id = -1;
+      s.ids[t] = id;
+    }
+    if (t < 32) {
+      int id = t < kTopK ? __ldg(ids + t) : -1;
+      bool ok = (t < kTopK) && (id >= 0) && (id < kExperts);
+      unsigned mask = __ballot_sync(0xffffffffu, ok);
+      if (mask == 0xffffu) {
+        if (t == 0) {
+          s.npacks = kTopK;
+          s.experts[pack] = __ldg(ids + pack);
+          s.rows[0] = pack;
+          s.count = 1;
+        }
+      } else {
+        if (t == 0) s.npacks = -1;
+      }
+    }
+    __syncthreads();
+    if (s.npacks == kTopK) return pack < kTopK;
+  }
   fused_plan(ids, tokens, s);
   if (pack >= s.npacks) return false;
   fused_rows(tokens, pack, s);
@@ -2137,7 +2162,7 @@ at::Tensor experts4_ring_shared_sm70_out(
                                        input, w13, s13, w2, s2, ids, topk,
                                        kFusedTiles2, kWideMaxTokens);
   const int tokens = static_cast<int>(input.size(0));
-  const bool wide = tokens > kFusedMaxTokens;
+  const bool wide = tokens >= 2;
   const auto device = input.device();
   check_tensor(shared_x, at::kHalf, {tokens, kSharedK}, device, "shared_x");
   TORCH_CHECK(shared_w13.is_cuda() && shared_w13.device() == device &&

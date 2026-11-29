@@ -1749,7 +1749,125 @@ __global__ void __launch_bounds__(kNarrowMergeThreads, 6)
   }
 }
 
+
+template <int Threads>
+__global__ void __launch_bounds__(Threads, 8)
+    hy4_attn_merge_o_latent_kernel(const MergeVGateParams p) {
+  __shared__ volatile float weights[kShortSplits];
+  __shared__ volatile float totals[kShortSplits];
+  __shared__ volatile float inv_denom;
+  const int tid = threadIdx.x;
+  const int head = blockIdx.y;
+  const int row = blockIdx.z;
+  const int d = blockIdx.x * Threads + tid;
+  const int length = p.counts[row];
+  const int ns = p.short_splits && length <= kShortKeys
+      ? (length + kShortTile - 1) / kShortTile
+      : compute_num_splits(length, p.max_splits);
+  half* dst = p.o_latent + (static_cast<size_t>(head) * p.m + row) * kKvRank;
+  if (ns == 0) {
+    dst[d] = __float2half_rn(0.0f);
+    return;
+  }
+  const int64_t base_slot = static_cast<int64_t>(row * p.heads + head) * p.ws_splits;
+  if (tid < 32) {
+    const float sink = __ldg(p.sinks + head);
+    float first = tid < ns ? p.state[2 * (base_slot + tid)] : sink;
+    float second = tid + 32 < ns ? p.state[2 * (base_slot + tid + 32)] : sink;
+    float maximum = fmaxf(sink, fmaxf(first, second));
+    for (int offset = 16; offset > 0; offset /= 2) {
+      maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, offset));
+    }
+    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    if (tid < ns) {
+      weights[tid] = expf(first - maximum);
+      totals[tid] = p.state[2 * (base_slot + tid) + 1];
+    }
+    if (tid + 32 < ns) {
+      weights[tid + 32] = expf(second - maximum);
+      totals[tid + 32] = p.state[2 * (base_slot + tid + 32) + 1];
+    }
+    __syncwarp();
+    if (tid == 0) {
+      float denom = expf(sink - maximum);
+      for (int s = 0; s < ns; ++s) {
+        denom = __fadd_rn(denom, __fmul_rn(totals[s], weights[s]));
+      }
+      inv_denom = 1.0f / denom;
+    }
+  }
+  __syncthreads();
+  float num = 0.0f;
+  const float* acc = p.acc + base_slot * kKvRank + d;
+  for (int s = 0; s < ns; ++s) {
+    num = __fadd_rn(num, __fmul_rn(acc[s * kKvRank], weights[s]));
+  }
+  dst[d] = __float2half_rn(num * inv_denom);
+}
+
+__global__ void __launch_bounds__(kNarrowMergeThreads, 8)
+    hy4_attn_v_gate_w8_narrow_kernel(const MergeVGateParams p) {
+  __shared__ volatile float red[kWarpsK * 8 * kNarrowMergeCols];
+  const int tid = threadIdx.x;
+  const int head = blockIdx.y;
+  const int n0 = blockIdx.x * kNarrowMergeCols;
+  const auto* w = p.uv8 + head * hy4_w8::matrix_bytes(kVHead, kKvRank);
+  const half* x = p.o_latent + static_cast<size_t>(head) * p.m * kKvRank;
+  hy4_w8::slice16<1, false, kWarpsK, 1>(
+      x, w, p.m, kVHead, kKvRank, n0, 0, kKvRank, red);
+  if (tid < p.m * kNarrowMergeCols) {
+    const int row = tid / kNarrowMergeCols;
+    const int col = tid % kNarrowMergeCols;
+    float v = red[tid];
+#pragma unroll
+    for (int warp = 1; warp < kWarpsK; ++warp) {
+      v = __fadd_rn(v, red[warp * 8 * kNarrowMergeCols + tid]);
+    }
+    const int out_off = (row * p.heads + head) * kVHead + n0 + col;
+    p.out[out_off] = __hmul(__float2half_rn(v), __ldg(p.gate_sig + out_off));
+  }
+}
+
+__global__ void __launch_bounds__(128, 8)
+    hy4_attn_v_gate_w8_16_kernel(const MergeVGateParams p) {
+  __shared__ volatile float red[2 * 8 * 16];
+  const int tid = threadIdx.x;
+  const int head = blockIdx.y;
+  const int n0 = blockIdx.x * 16;
+  const auto* w = p.uv8 + head * hy4_w8::matrix_bytes(kVHead, kKvRank);
+  const half* x = p.o_latent + static_cast<size_t>(head) * p.m * kKvRank;
+  hy4_w8::slice16<1, false, 2, 2>(
+      x, w, p.m, kVHead, kKvRank, n0, 0, kKvRank, red);
+  if (tid < p.m * 16) {
+    const int row = tid / 16;
+    const int col = tid % 16;
+    float v = __fadd_rn(red[tid], red[8 * 16 + tid]);
+    const int out_off = (row * p.heads + head) * kVHead + n0 + col;
+    p.out[out_off] = __hmul(__float2half_rn(v), __ldg(p.gate_sig + out_off));
+  }
+}
+
 void launch_w8_narrow_merge(MergeVGateParams p, cudaStream_t stream) {
+  const char* mm_env = std::getenv("HY4_MERGE_MODE");
+  const int mm = mm_env ? std::atoi(mm_env) : 2;
+  if (mm == 1) {
+    hy4_attn_merge_o_latent_kernel<128><<<dim3(kKvRank / 128, p.heads, p.m), 128, 0, stream>>>(p);
+    hy4_attn_v_gate_w8_narrow_kernel<<<dim3(kVHead / kNarrowMergeCols, p.heads), kNarrowMergeThreads, 0, stream>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  if (mm == 2) {
+    hy4_attn_merge_o_latent_kernel<64><<<dim3(kKvRank / 64, p.heads, p.m), 64, 0, stream>>>(p);
+    hy4_attn_v_gate_w8_narrow_kernel<<<dim3(kVHead / kNarrowMergeCols, p.heads), kNarrowMergeThreads, 0, stream>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  if (mm == 3) {
+    hy4_attn_merge_o_latent_kernel<64><<<dim3(kKvRank / 64, p.heads, p.m), 64, 0, stream>>>(p);
+    hy4_attn_v_gate_w8_16_kernel<<<dim3(kVHead / 16, p.heads), 128, 0, stream>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   static int cached_blocks_by_dev[16] = {0};
   int dev = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));
