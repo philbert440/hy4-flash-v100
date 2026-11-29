@@ -31,6 +31,10 @@ from vllm.entrypoints.openai.engine.protocol import (
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
+from vllm.sampling_params import StructuredOutputsParams
+from vllm.tool_parsers.structural_tag_registry import (
+    get_enable_structured_outputs_in_reasoning,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.utils import _extract_tool_info, partial_tag_overlap
@@ -1161,24 +1165,275 @@ class HYV4ToolParser(ToolParser):
         self._extractor = build_tool_extractor(tokenizer, strict=True)
         self._mirror_state()
 
+    def _build_tool_choice_structural_tag(
+        self,
+        tools: list[ToolSchema],
+        *,
+        allow_parallel: bool,
+        relax_values: bool = False,
+    ) -> str:
+        from xgrammar.structural_tag import (
+            AnyTextFormat,
+            ConstStringFormat,
+            JSONSchemaFormat,
+            OptionalFormat,
+            OrFormat,
+            RegexFormat,
+            SequenceFormat,
+            StarFormat,
+            StructuralTag,
+            TagFormat,
+            TagsWithSeparatorFormat,
+        )
+
+        ext = self._extractor
+        ak_s, ak_e = ext.arg_key_start_token, ext.arg_key_end_token
+        av_s, av_e = ext.arg_value_start_token, ext.arg_value_end_token
+        tc_s, tc_e = ext.tool_call_start_token, ext.tool_call_end_token
+        tcs_s, tcs_e = ext.tool_calls_start_token, ext.tool_calls_end_token
+        token_suffix = ext.tool_calls_start_token[len("<tool_calls"):-1]
+        think_e = f"</think{token_suffix}>"
+
+        free_arg = SequenceFormat(
+            elements=[
+                TagFormat(
+                    begin=ak_s,
+                    content=AnyTextFormat(excludes=[ak_e]),
+                    end=ak_e,
+                ),
+                TagFormat(
+                    begin=av_s,
+                    content=AnyTextFormat(excludes=[av_e]),
+                    end=av_e,
+                ),
+            ]
+        )
+
+        def _value_format(prop_schema: dict[str, Any], root_schema: dict[str, Any]):
+            if relax_values or not isinstance(prop_schema, dict):
+                return AnyTextFormat(excludes=[av_e])
+            resolved = prop_schema
+            try:
+                if _is_ref_type(prop_schema):
+                    resolved = _resolve_ref_type(prop_schema, root_schema) or prop_schema
+                else:
+                    resolved = (
+                        _resolve_union_ref_types(prop_schema, root_schema)
+                        or prop_schema
+                    )
+            except Exception:
+                return AnyTextFormat(excludes=[av_e])
+
+            if not isinstance(resolved, dict):
+                return AnyTextFormat(excludes=[av_e])
+
+            enum_vals = resolved.get("enum")
+            if isinstance(enum_vals, list) and enum_vals:
+                opts = []
+                for v in enum_vals:
+                    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                    opts.append(ConstStringFormat(value=s))
+                return opts[0] if len(opts) == 1 else OrFormat(elements=opts)
+
+            if "const" in resolved:
+                v = resolved["const"]
+                s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                return ConstStringFormat(value=s)
+
+            options = _get_schema_options(resolved)
+            branches = []
+            seen_any_text = False
+            for opt in options:
+                t = _normalize_type(opt.get("type", "string"))
+                if t == "null":
+                    branches.append(ConstStringFormat(value="null"))
+                elif t == "boolean":
+                    branches.append(
+                        OrFormat(
+                            elements=[
+                                ConstStringFormat(value="true"),
+                                ConstStringFormat(value="false"),
+                            ]
+                        )
+                    )
+                elif t in ("integer", "number", "array", "object"):
+                    schema_copy = dict(opt)
+                    if "$defs" in root_schema and "$defs" not in schema_copy:
+                        schema_copy["$defs"] = root_schema["$defs"]
+                    if "definitions" in root_schema and "definitions" not in schema_copy:
+                        schema_copy["definitions"] = root_schema["definitions"]
+                    branches.append(
+                        JSONSchemaFormat(json_schema=schema_copy, style="json")
+                    )
+                else:
+                    pattern = opt.get("pattern")
+                    if isinstance(pattern, str) and pattern:
+                        branches.append(RegexFormat(pattern=pattern))
+                    elif not seen_any_text:
+                        seen_any_text = True
+                        branches.append(AnyTextFormat(excludes=[av_e]))
+
+            if not branches:
+                return AnyTextFormat(excludes=[av_e])
+            return branches[0] if len(branches) == 1 else OrFormat(elements=branches)
+
+        tool_tags = []
+        for tool in tools:
+            params = tool.get("parameters")
+            if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+                props = params["properties"]
+                req_set = set(params.get("required") or [])
+                elems = []
+                for key, prop_schema in props.items():
+                    val_fmt = _value_format(prop_schema, params)
+                    entry = SequenceFormat(
+                        elements=[
+                            ConstStringFormat(value=f"{ak_s}{key}{ak_e}{av_s}"),
+                            val_fmt,
+                            ConstStringFormat(value=av_e),
+                        ]
+                    )
+                    if key in req_set:
+                        elems.append(entry)
+                    else:
+                        elems.append(OptionalFormat(content=entry))
+                if params.get("additionalProperties") is True or (
+                    not props and params.get("additionalProperties") is not False
+                ):
+                    elems.append(StarFormat(content=free_arg))
+                if not elems:
+                    args_fmt = ConstStringFormat(value="")
+                elif len(elems) == 1:
+                    args_fmt = elems[0]
+                else:
+                    args_fmt = SequenceFormat(elements=elems)
+            else:
+                args_fmt = StarFormat(content=free_arg)
+
+            tool_tags.append(
+                TagFormat(
+                    begin=f"{tc_s}{tool['name']}",
+                    content=args_fmt,
+                    end=tc_e,
+                )
+            )
+
+        if allow_parallel and len(tool_tags) >= 1:
+            calls_body = TagsWithSeparatorFormat(
+                tags=tool_tags,
+                separator="",
+                at_least_one=True,
+            )
+        elif len(tool_tags) == 1:
+            calls_body = tool_tags[0]
+        else:
+            calls_body = OrFormat(elements=tool_tags)
+
+        tool_block = SequenceFormat(
+            elements=[
+                OptionalFormat(content=RegexFormat(pattern=r"[ \n\t]{1,8}")),
+                ConstStringFormat(value=tcs_s),
+                calls_body,
+                ConstStringFormat(value=tcs_e),
+            ]
+        )
+
+        if get_enable_structured_outputs_in_reasoning():
+            root_fmt = SequenceFormat(
+                elements=[
+                    OptionalFormat(
+                        content=TagFormat(
+                            begin="",
+                            content=AnyTextFormat(excludes=[think_e]),
+                            end=think_e,
+                        )
+                    ),
+                    tool_block,
+                ]
+            )
+        else:
+            root_fmt = tool_block
+
+        return json.dumps(StructuralTag(format=root_fmt).model_dump())
+
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatCompletionRequest | ResponsesRequest:
-        """Skip JSON-schema guided decoding for required/named tool choice.
+        """Enforce required and named tool_choice with HYV4 structural tags.
 
-        It would force a JSON array, which this parser cannot read back, so
-        the calls would be silently returned as content.
+        Standard JSON-schema guided decoding would emit a JSON array that this
+        parser cannot parse back. Instead, install an xgrammar StructuralTag
+        matching HYV4 native ``<tool_calls><tool_call>...`` wire format while
+        keeping ``supports_required_and_named = False`` so output parsing stays
+        on this parser.
         """
         tool_choice = request.tool_choice
-        if request.tools and (
-            tool_choice == "required"
-            or isinstance(
-                tool_choice,
-                (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
+        if not request.tools:
+            return super().adjust_request(request)
+
+        is_required = tool_choice == "required"
+        is_named = isinstance(
+            tool_choice,
+            (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
+        )
+        if not (is_required or is_named):
+            return super().adjust_request(request)
+
+        plain_tools = self._tools(request) or []
+        if is_named:
+            target_name = (
+                tool_choice.function.name
+                if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam)
+                else tool_choice.name
             )
-        ):
+            selected_tools = [t for t in plain_tools if t["name"] == target_name]
+            allow_parallel = False
+        else:
+            selected_tools = plain_tools
+            allow_parallel = getattr(request, "parallel_tool_calls", True) is not False
+
+        if not selected_tools:
             return request
-        return super().adjust_request(request)
+
+        from xgrammar import Grammar
+
+        tag_json = None
+        for relax in (False, True):
+            try:
+                candidate = self._build_tool_choice_structural_tag(
+                    selected_tools,
+                    allow_parallel=allow_parallel,
+                    relax_values=relax,
+                )
+                Grammar.from_structural_tag(candidate)
+                tag_json = candidate
+                break
+            except Exception as exc:
+                if not relax:
+                    logger.warning(
+                        "HYV4ToolParser: tool schemas are not xgrammar-compatible "
+                        "(%s); retrying with unconstrained tool argument values.",
+                        exc,
+                    )
+                else:
+                    logger.warning(
+                        "HYV4ToolParser: structural tag compilation failed (%s); "
+                        "leaving tool_choice unconstrained.",
+                        exc,
+                    )
+
+        if tag_json is None:
+            return request
+
+        if request.structured_outputs is None:
+            request.structured_outputs = StructuredOutputsParams(
+                structural_tag=tag_json,
+            )
+        else:
+            request.structured_outputs.structural_tag = tag_json
+        if isinstance(request, ChatCompletionRequest):
+            request.response_format = None
+        return request
 
     def _mirror_state(self) -> None:
         # Alias the SAME list objects the extractor appends to, so the serving

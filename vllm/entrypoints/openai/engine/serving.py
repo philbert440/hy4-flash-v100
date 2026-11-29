@@ -512,6 +512,7 @@ class OpenAIServing(BeamSearchOnlineMixin):
             not use_mistral_tool_parser
             and request.tool_choice
             and isinstance(request.tool_choice, ToolChoiceFunction)
+            and (tool_parser_cls is None or tool_parser_cls.supports_required_and_named)
         ):
             # Forced Function Call (Responses API)
             if content is None:
@@ -573,7 +574,7 @@ class OpenAIServing(BeamSearchOnlineMixin):
                             request.tool_choice == "required"
                             or isinstance(
                                 request.tool_choice,
-                                ChatCompletionNamedToolChoiceParam,
+                                (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction),
                             )
                         )
                     )

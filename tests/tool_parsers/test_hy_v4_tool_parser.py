@@ -352,11 +352,36 @@ class TestAdjustRequest:
             {"type": "function", "function": {"name": "get_time"}},
         ],
     )
-    def test_required_and_named_are_not_json_constrained(self, parser, tool_choice):
-        """JSON guided decoding would hide the calls from this parser."""
+    def test_required_and_named_use_hy_v4_structural_tag(self, parser, tool_choice):
+        """Required and named tool_choice install native HYV4 structural tags."""
+        from xgrammar import Grammar
+
         request = make_request([], tool_choice=tool_choice)
-        assert parser.adjust_request(request).structured_outputs is None
+        adjusted = parser.adjust_request(request)
         assert HYV4ToolParser.supports_required_and_named is False
+        assert adjusted.structured_outputs is not None
+        assert adjusted.structured_outputs.json is None
+        tag_json = adjusted.structured_outputs.structural_tag
+        assert isinstance(tag_json, str)
+        assert "<tool_calls" in tag_json
+        assert "<tool_call" in tag_json
+        Grammar.from_structural_tag(tag_json)
+        if isinstance(tool_choice, dict):
+            assert "get_time" in tag_json
+            assert "get_weather" not in tag_json
+        else:
+            assert "get_time" in tag_json
+            assert "get_weather" in tag_json
+
+    def test_required_respects_parallel_tool_calls_false(self, parser):
+        from xgrammar import Grammar
+
+        request = make_request([], tool_choice="required")
+        request.parallel_tool_calls = False
+        adjusted = parser.adjust_request(request)
+        tag_json = adjusted.structured_outputs.structural_tag
+        assert "tags_with_separator" not in tag_json
+        Grammar.from_structural_tag(tag_json)
 
     def test_base_class_would_constrain_required(self, parser):
         request = make_request([], tool_choice="required")
