@@ -320,6 +320,20 @@ class HYV4FlashMLA(nn.Module):
             cuda_unpack=self._w8_cuda_unpack,
             fused_finish=self._w8_fused_finish,
         )
+        if (
+            gate_sig is None
+            and out.is_cuda
+            and out.dtype == torch.float16
+            and out.ndim == 3
+            and out.is_contiguous()
+            and (out.shape[2] & 7) == 0
+        ):
+            gate_raw = self.linear_gate(hidden_states)[0]
+            if gate_raw.is_contiguous() and gate_raw.dtype == torch.float16:
+                load_hy4_f7_attn_operator("transpose_sigmoid_mul_sm70")
+                out = torch.ops.hy4_f7_attn.transpose_sigmoid_mul_sm70(out, gate_raw)
+                return self._output_projection(out)
+            gate_sig = torch.sigmoid(gate_raw)
         out = out.transpose(0, 1).reshape(-1, self.num_local_heads * self.v_head_dim)
         if gate_sig is None:
             gate_sig = torch.sigmoid(self.linear_gate(hidden_states)[0])
@@ -393,7 +407,8 @@ class HYV4FlashAttention(HYV4FlashMLA):
         if self._pf_q_fuse:
             load_hy4_f7_attn_operator("bmm_q_rope_sm70")
         self._pf_dsa_bq = int(os.environ.get("HY4_PF_DSA_BQ", "64"))
-        self._pf_dsa_max_u = int(os.environ.get("HY4_PF_DSA_MAX_U", "6144"))
+        self._pf_dsa_max_u = int(os.environ.get("HY4_PF_DSA_MAX_U", "16384"))
+        self._pf_dsa_max_len = int(os.environ.get("HY4_PF_DSA_MAX_LEN", "131072"))
         self._pf_dsa_log = os.environ.get("HY4_PF_DSA_LOG", "0") == "1"
         self._dcp_splitk_cuda = bool(
             speed_setting("HY4_DCP_SPLITK_CUDA", vllm_config)
@@ -612,7 +627,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                         self.scaling,
                     )
                 if full_end < end:
-                    if length <= 8192:
+                    if length <= self._pf_dsa_max_len:
                         hits, fbs, sum_u = torch.ops.hy4_f7_attn.dsa_prefill_union_sm70(
                             q[full_end:end],
                             cache,

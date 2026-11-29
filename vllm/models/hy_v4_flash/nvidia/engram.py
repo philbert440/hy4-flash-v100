@@ -17,6 +17,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
@@ -683,6 +684,7 @@ class FlashEngram(nn.Module):
         self._pf_engram_fast = bool(speed_setting("HY4_PF_ENGRAM_FAST", vllm_config))
         self.register_buffer("_projection_weight", None, persistent=False)
         self.register_buffer("_projection_bias", None, persistent=False)
+        self.register_buffer("_projection_bias_full", None, persistent=False)
         if self._packed_engram:
             self.prepare_projection_bundle()
 
@@ -739,15 +741,29 @@ class FlashEngram(nn.Module):
             local.layer_name,
             [norm.weight for norm in self.lookup_per_head_norms],
         )
-        if (
+        packed_ready = (
             self._packed_engram
-            and (num_tokens <= 4 or num_tokens <= small_rows())
             and self._projection_weight is not None
             and self._projection_weight.device == x.device
             and self._projection_weight.dtype == x.dtype
-        ):
+        )
+        if packed_ready and (num_tokens <= 4 or num_tokens <= small_rows()):
             partial = F.linear(x, self._projection_weight, self._projection_bias)
             packed = tensor_model_parallel_all_reduce(partial)
+            *keys, value = packed.split(self.hidden_size, dim=1)
+        elif packed_ready and self._pf_engram_fast and num_tokens >= 1024 and local.tp_size > 1:
+            # Prefill large-M: AllGather(x=8MB) + AllGather(W=30MB) + 1 GEMM
+            # avoids 120MB AllReduce and enables fused_gate in hy4_flash_engram_apply.
+            bias_full = self._projection_bias_full
+            if bias_full is None:
+                bias_full = tensor_model_parallel_all_reduce(
+                    self._projection_bias.clone()
+                )
+                if not get_forward_context().is_dummy_run:
+                    self._projection_bias_full = bias_full
+            x_full = tensor_model_parallel_all_gather(x, dim=-1)
+            w_full = tensor_model_parallel_all_gather(self._projection_weight, dim=-1)
+            packed = F.linear(x_full, w_full, bias_full)
             *keys, value = packed.split(self.hidden_size, dim=1)
         else:
             keys = [self._project(proj, x) for proj in self.key_projs]

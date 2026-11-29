@@ -563,17 +563,17 @@ Result alloc_bridge_optional_split(
 // Replaces Triton _ihc_post + _ihc_pre_stage1 + _ihc_pre_stage2 + rms_norm for M > 24.
 // =============================================================================
 
-constexpr int kPfSplits = 24;  // 6 chunks per channel * 4 channels = 24 (512 elems/chunk)
+constexpr int kPfSplitsSmall = 24;  // 6 chunks per channel * 4 channels = 24 (512 elems/chunk)
 
 template <bool HasPrev>
 __global__ void __launch_bounds__(128, 6)
-hc_prefill_stage1_kernel(
+hc_prefill_stage1_small_kernel(
     const half* __restrict__ residual,       // [M, 4, 3072]
     half* __restrict__ updated,              // [M, 4, 3072] (may alias residual)
     const half* __restrict__ previous,       // [M, 3072] (if HasPrev)
     const float* __restrict__ previous_post, // [M, 4] (if HasPrev)
     const float* __restrict__ weight,        // [8, 12288]
-    float* __restrict__ partial,             // [M, kPfSplits, 9]
+    float* __restrict__ partial,             // [M, kPfSplitsSmall, 9]
     int rows) {
   constexpr int kBM = 64;  // 4 warps * 16 tokens/warp -> 64x weight reuse!
   const int row_base = blockIdx.x * kBM;
@@ -643,7 +643,7 @@ hc_prefill_stage1_kernel(
     }
 
     // Warp reduction only (ZERO __syncthreads(), ZERO atomics!)
-    float* dst = partial + (static_cast<int64_t>(r) * kPfSplits + split) * kFields;
+    float* dst = partial + (static_cast<int64_t>(r) * kPfSplitsSmall + split) * kFields;
 #pragma unroll
     for (int f = 0; f < kFields; ++f) {
       const float s = warp_sum(acc[f]);
@@ -652,11 +652,121 @@ hc_prefill_stage1_kernel(
   }
 }
 
-template <bool Normalize>
+
+constexpr int kPfSplits = 12;  // 12 chunks of 256 elems along D; each CTA covers all 4 channels (1x previous read!)
+
+template <bool HasPrev>
+__global__ void __launch_bounds__(128, 4)
+hc_prefill_stage1_kernel(
+    const half* __restrict__ residual,       // [M, 4, 3072]
+    half* __restrict__ updated,              // [M, 4, 3072] (may alias residual)
+    const half* __restrict__ previous,       // [M, 3072] (if HasPrev)
+    const float* __restrict__ previous_post, // [M, 4] (if HasPrev)
+    const float* __restrict__ weight,        // [8, 12288]
+    float* __restrict__ partial,             // [M, kPfSplits, 9]
+    int rows) {
+  constexpr int kBM = 32;  // 4 warps * 8 tokens/warp -> 16 KB SMEM for s_prev, 32x weight reuse!
+  const int row_base = blockIdx.x * kBM;
+  const int split = blockIdx.y;  // 0..11
+  const int d_split = split * 256;
+
+  const int tid = threadIdx.x;   // 0..127
+  const int warp = tid >> 5;     // 0..3
+  const int lane = tid & 31;     // 0..31 (each lane owns 8 contiguous elems = uint4!)
+
+  const int row_end = min(row_base + kBM, rows);
+  const int n_rows = row_end - row_base;
+  constexpr int kWidthU4 = kWidth >> 3;
+  constexpr int kHiddenU4 = kHidden >> 3;
+  const int d_col_u4 = (d_split + lane * 8) >> 3;
+
+  // Cache previous[row_base..row_end, d_split..+255] ONCE in SMEM (16 KB) -> eliminates 3x HBM2 reads!
+  __shared__ uint4 s_prev[kBM][32];
+  __shared__ float s_part[kBM][kFields];
+
+  if constexpr (HasPrev) {
+    for (int ri = warp; ri < n_rows; ri += 4) {
+      const int64_t prev_idx = static_cast<int64_t>(row_base + ri) * kHiddenU4 + d_col_u4;
+      s_prev[ri][lane] = __ldg(reinterpret_cast<const uint4*>(previous) + prev_idx);
+    }
+  }
+  for (int i = tid; i < kBM * kFields; i += 128) {
+    reinterpret_cast<float*>(s_part)[i] = 0.f;
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int c = 0; c < kChannels; ++c) {
+    // Load 8 gates * 8 floats for this lane into registers (ZERO SMEM, ZERO bank conflicts!)
+    const int k_split = c * kHidden + d_split;
+    const int w_col = k_split + lane * 8;
+    float4 w0[kGates];
+    float4 w1[kGates];
+#pragma unroll
+    for (int g = 0; g < kGates; ++g) {
+      const float* wp = weight + g * kWidth + w_col;
+      w0[g] = __ldg(reinterpret_cast<const float4*>(wp));
+      w1[g] = __ldg(reinterpret_cast<const float4*>(wp + 4));
+    }
+    const int res_col_u4 = (k_split + lane * 8) >> 3;
+
+    for (int ri = warp; ri < n_rows; ri += 4) {
+      const int r = row_base + ri;
+      const int64_t res_u4_idx = static_cast<int64_t>(r) * kWidthU4 + res_col_u4;
+      const uint4 ru = reinterpret_cast<const uint4*>(residual)[res_u4_idx];
+      const half* rh = reinterpret_cast<const half*>(&ru);
+      float vf[8];
+      if constexpr (HasPrev) {
+        const float gp = __ldg(previous_post + static_cast<int64_t>(r) * kChannels + c);
+        const uint4 pu = s_prev[ri][lane];
+        const half* ph = reinterpret_cast<const half*>(&pu);
+        Half8 out_h;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float v = __fadd_rn(__fmul_rn(gp, __half2float(ph[i])), __half2float(rh[i]));
+          const half vh = __float2half_rn(v);
+          out_h.data[i] = vh;
+          vf[i] = __half2float(vh);
+        }
+        reinterpret_cast<uint4*>(updated)[res_u4_idx] = *reinterpret_cast<const uint4*>(&out_h);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          vf[i] = __half2float(rh[i]);
+        }
+      }
+
+      float acc[kFields];
+      acc[0] = vf[0] * vf[0] + vf[1] * vf[1] + vf[2] * vf[2] + vf[3] * vf[3] +
+               vf[4] * vf[4] + vf[5] * vf[5] + vf[6] * vf[6] + vf[7] * vf[7];
+#pragma unroll
+      for (int g = 0; g < kGates; ++g) {
+        acc[g + 1] = vf[0] * w0[g].x + vf[1] * w0[g].y + vf[2] * w0[g].z + vf[3] * w0[g].w +
+                     vf[4] * w1[g].x + vf[5] * w1[g].y + vf[6] * w1[g].z + vf[7] * w1[g].w;
+      }
+#pragma unroll
+      for (int f = 0; f < kFields; ++f) {
+        const float ws = warp_sum(acc[f]);
+        if (lane == 0) s_part[ri][f] += ws;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Single coalesced write of partial[row_base..row_end, split, 0..8]
+  for (int idx = tid; idx < n_rows * kFields; idx += 128) {
+    const int ri = idx / kFields;
+    const int f = idx - ri * kFields;
+    partial[(static_cast<int64_t>(row_base + ri) * kPfSplits + split) * kFields + f] =
+        s_part[ri][f];
+  }
+}
+
+template <bool Normalize, int Splits>
 __global__ void __launch_bounds__(128, 8)
 hc_prefill_stage2_kernel(
     const half* __restrict__ updated,        // [M, 4, 3072]
-    const float* __restrict__ partial,       // [M, kPfSplits, 9]
+    const float* __restrict__ partial,       // [M, Splits, 9]
     const float* __restrict__ scale,         // [2]
     const float* __restrict__ base,          // [8]
     half* __restrict__ reduced,              // [M, 3072]
@@ -680,10 +790,10 @@ hc_prefill_stage2_kernel(
 
   // Reduce 24 splits for all 9 fields using threads 0..8 (each thread sums 24 floats)
   if (tid < kFields) {
-    const float* prow = partial + static_cast<int64_t>(row) * kPfSplits * kFields + tid;
+    const float* prow = partial + static_cast<int64_t>(row) * Splits * kFields + tid;
     float s = 0.f;
 #pragma unroll
-    for (int sp = 0; sp < kPfSplits; ++sp) {
+    for (int sp = 0; sp < Splits; ++sp) {
       s += prow[sp * kFields];
     }
     st_tot[tid] = s;
@@ -799,55 +909,106 @@ Result prefill_hc_bridge(
   auto post_out = at::empty({rows, kChannels}, residual.options().dtype(at::kFloat));
   if (rows == 0) return {reduced, post_out, updated};
 
-  auto partial = at::empty({rows, kPfSplits, kFields}, residual.options().dtype(at::kFloat));
-  const dim3 grid1((rows + 63) / 64, kPfSplits);
-  if (has_prev) {
-    hc_prefill_stage1_kernel<true><<<grid1, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
-        reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
-        reinterpret_cast<const half*>(previous->data_ptr<at::Half>()),
-        previous_post->data_ptr<float>(),
-        weight.data_ptr<float>(),
-        partial.data_ptr<float>(),
-        rows);
-  } else {
-    hc_prefill_stage1_kernel<false><<<grid1, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
-        reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
-        nullptr, nullptr,
-        weight.data_ptr<float>(),
-        partial.data_ptr<float>(),
-        rows);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-
+  const bool use_large = (rows >= 512);
   const bool do_norm = rms_weight.has_value() && rms_weight->defined();
-  if (do_norm) {
-    hc_prefill_stage2_kernel<true><<<rows, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
-        partial.data_ptr<float>(),
-        scale.data_ptr<float>(),
-        base.data_ptr<float>(),
-        reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
-        post_out.data_ptr<float>(),
-        reinterpret_cast<const half*>(rms_weight->data_ptr<at::Half>()),
-        static_cast<float>(magnitude),
-        static_cast<float>(hc_eps),
-        static_cast<float>(norm_eps),
-        static_cast<float>(rms_eps));
+  if (use_large) {
+    auto partial = at::empty({rows, kPfSplits, kFields}, residual.options().dtype(at::kFloat));
+    const dim3 grid1((rows + 31) / 32, kPfSplits);
+    if (has_prev) {
+      hc_prefill_stage1_kernel<true><<<grid1, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(previous->data_ptr<at::Half>()),
+          previous_post->data_ptr<float>(),
+          weight.data_ptr<float>(),
+          partial.data_ptr<float>(),
+          rows);
+    } else {
+      hc_prefill_stage1_kernel<false><<<grid1, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+          nullptr, nullptr,
+          weight.data_ptr<float>(),
+          partial.data_ptr<float>(),
+          rows);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (do_norm) {
+      hc_prefill_stage2_kernel<true, kPfSplits><<<rows, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+          partial.data_ptr<float>(),
+          scale.data_ptr<float>(),
+          base.data_ptr<float>(),
+          reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+          post_out.data_ptr<float>(),
+          reinterpret_cast<const half*>(rms_weight->data_ptr<at::Half>()),
+          static_cast<float>(magnitude),
+          static_cast<float>(hc_eps),
+          static_cast<float>(norm_eps),
+          static_cast<float>(rms_eps));
+    } else {
+      hc_prefill_stage2_kernel<false, kPfSplits><<<rows, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+          partial.data_ptr<float>(),
+          scale.data_ptr<float>(),
+          base.data_ptr<float>(),
+          reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+          post_out.data_ptr<float>(),
+          nullptr,
+          static_cast<float>(magnitude),
+          static_cast<float>(hc_eps),
+          static_cast<float>(norm_eps),
+          0.f);
+    }
   } else {
-    hc_prefill_stage2_kernel<false><<<rows, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
-        partial.data_ptr<float>(),
-        scale.data_ptr<float>(),
-        base.data_ptr<float>(),
-        reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
-        post_out.data_ptr<float>(),
-        nullptr,
-        static_cast<float>(magnitude),
-        static_cast<float>(hc_eps),
-        static_cast<float>(norm_eps),
-        0.f);
+    auto partial = at::empty({rows, kPfSplitsSmall, kFields}, residual.options().dtype(at::kFloat));
+    const dim3 grid1((rows + 63) / 64, kPfSplitsSmall);
+    if (has_prev) {
+      hc_prefill_stage1_small_kernel<true><<<grid1, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(previous->data_ptr<at::Half>()),
+          previous_post->data_ptr<float>(),
+          weight.data_ptr<float>(),
+          partial.data_ptr<float>(),
+          rows);
+    } else {
+      hc_prefill_stage1_small_kernel<false><<<grid1, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+          reinterpret_cast<half*>(updated.data_ptr<at::Half>()),
+          nullptr, nullptr,
+          weight.data_ptr<float>(),
+          partial.data_ptr<float>(),
+          rows);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (do_norm) {
+      hc_prefill_stage2_kernel<true, kPfSplitsSmall><<<rows, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+          partial.data_ptr<float>(),
+          scale.data_ptr<float>(),
+          base.data_ptr<float>(),
+          reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+          post_out.data_ptr<float>(),
+          reinterpret_cast<const half*>(rms_weight->data_ptr<at::Half>()),
+          static_cast<float>(magnitude),
+          static_cast<float>(hc_eps),
+          static_cast<float>(norm_eps),
+          static_cast<float>(rms_eps));
+    } else {
+      hc_prefill_stage2_kernel<false, kPfSplitsSmall><<<rows, 128, 0, stream>>>(
+          reinterpret_cast<const half*>(updated.data_ptr<at::Half>()),
+          partial.data_ptr<float>(),
+          scale.data_ptr<float>(),
+          base.data_ptr<float>(),
+          reinterpret_cast<half*>(reduced.data_ptr<at::Half>()),
+          post_out.data_ptr<float>(),
+          nullptr,
+          static_cast<float>(magnitude),
+          static_cast<float>(hc_eps),
+          static_cast<float>(norm_eps),
+          0.f);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {reduced, post_out, updated};

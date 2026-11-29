@@ -105,6 +105,20 @@ class Qwen38Nvfp4W13TailN64KernelImpl final : public KernelImpl<Gemm> {
   }
 };
 
+// Hy4-flash TP4 g32 AWQ MoE prefill tiles (W13 N=768 K=1536, W2 N=1536 K=384).
+// Gated to Hy4 prefill dimensions and batch sizes so decode and other models
+// retain their exact existing candidate sets.
+template <class Gemm, int MinM, int MaxM>
+class Hy4AwqPrefillKernelImpl final : public KernelImpl<Gemm> {
+ public:
+  bool is_feasible(const GemmDesc& desc) const noexcept override {
+    return desc.m >= MinM && desc.m <= MaxM &&
+           ((desc.n == 768 && desc.k == 1536) ||
+            (desc.n == 1536 && desc.k == 384)) &&
+           KernelImpl<Gemm>::is_feasible(desc);
+  }
+};
+
 }  // namespace
 
 void Registry::sm70_884_4() {
@@ -423,6 +437,10 @@ void Registry::sm70_884_4() {
         Add<C::Type<  8, 256,  64, 1, 4, 1, D, S, 2, true, 1, 64>>();
         // GroupSizeV=32
         Add<C::Type<128, 128,  16, 2, 2, 1, D, D, 2, true, 1, 32,  64, 128>>();
+        using Hy4Prefill64x256 = C::Type<64, 256, 16, 1, 4, 1, D, D, 2, true, 1, 32, 64, 128>;
+        Add(std::make_unique<Hy4AwqPrefillKernelImpl<typename Hy4Prefill64x256::Kernel, 24576, 1048576>>());
+        using Hy4Prefill32x256 = C::Type<32, 256, 32, 1, 4, 1, D, D, 2, true, 1, 32, 32, 128>;
+        Add(std::make_unique<Hy4AwqPrefillKernelImpl<typename Hy4Prefill32x256::Kernel, 8192, 24575>>());
         Add<C::Type< 64, 128,  32, 1, 4, 1, D, S, 2, true, 1, 32,  32, 128>>();
         Add<C::Type< 32, 128,  32, 1, 4, 1, D, S, 2, true, 1, 32>>();
         Add<C::Type< 16, 128,  32, 1, 4, 1, D, S, 2, true, 1, 32>>();

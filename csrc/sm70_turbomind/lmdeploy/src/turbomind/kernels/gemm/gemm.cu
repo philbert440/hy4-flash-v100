@@ -225,6 +225,21 @@ std::optional<Sm70AwqTp2FastTarget> GetSm70AwqTp2FastTarget(
           desc.n, desc.k, 32, 128, 32, 1, 2, true, "c32x128_a1x1x32_00"};
     }
   }
+  if (desc.arch == 700 && desc.type_a == kHalf && desc.type_b == kUint4 &&
+      desc.type_c == kHalf && desc.quant_b.group_size == 32 &&
+      desc.m >= 8192 &&
+      ((desc.n == 768 && desc.k == 1536) ||
+       (desc.n == 1536 && desc.k == 384)) &&
+      (desc.striding_a == Striding::kIndexed ||
+       desc.striding_a == Striding::kBlocked)) {
+    const int swizzle = (desc.n == 768) ? 2 : 3;
+    if (desc.m >= 24576) {
+      return Sm70AwqTp2FastTarget{desc.n, desc.k, 64, 256, 16, 1, swizzle, true,
+                                  "c64x128_a1x1x16_00"};
+    }
+    return Sm70AwqTp2FastTarget{desc.n, desc.k, 32, 256, 32, 1, swizzle, true,
+                                "c32x128_a1x1x32_00"};
+  }
   if (Sm70Nvfp4Qwen38Tp4M1FastSelectorEnabled()) {
     // Qwen3.8-27B NVFP4 TP4 decode. The exact-MNK registry entries keep
     // these small-N tactics out of prefill and unrelated model shapes.
