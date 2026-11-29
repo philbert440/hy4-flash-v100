@@ -161,6 +161,50 @@ if hasattr(torch.ops._C, "awq_sm70_prepare_compact"):
         return [tm_weight, tm_scales, meta]
 
 
+def awq_sm70_prepare_batched_compact(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    group_size: int,
+    interleave_gated_silu: bool = False,
+    native_policy: tuple[str, ...] = (),
+) -> list[torch.Tensor]:
+    return call_native(
+        _op("awq_sm70_prepare_batched_compact"),
+        native_policy,
+        qweight,
+        scales,
+        qzeros,
+        group_size,
+        interleave_gated_silu,
+    )
+
+
+if hasattr(torch.ops._C, "awq_sm70_prepare_batched_compact"):
+
+    @register_fake("_C::awq_sm70_prepare_batched_compact")
+    def _awq_sm70_prepare_batched_compact_fake(
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        qzeros: torch.Tensor,
+        group_size: int,
+        interleave_gated_silu: bool,
+        native_policy: tuple[str, ...] = (),
+    ) -> list[torch.Tensor]:
+        del qzeros, group_size, interleave_gated_silu
+        e = qweight.size(0)
+        n = qweight.size(2) * 8
+        num_groups = scales.size(1)
+        tm_weight = torch.empty_like(qweight)
+        tm_scales = torch.empty(
+            (e, num_groups, n, 3),
+            dtype=torch.uint8,
+            device=qweight.device,
+        )
+        meta = torch.empty((2,), dtype=torch.int64, device=qweight.device)
+        return [tm_weight, tm_scales, meta]
+
+
 def awq_sm70_dequantize_out(
     out: torch.Tensor,
     qweight: torch.Tensor,

@@ -39,6 +39,7 @@ CONFIGURED_OPERATORS = GGUF_OPERATORS + (
     "awq_sm70_dequantize_out",
     "awq_sm70_prepare",
     "awq_sm70_prepare_compact",
+    "awq_sm70_prepare_batched_compact",
     "fp8_gemm_sm70_out",
     "fp8_gemm_sm70_out_auto",
     "fp8_gemm_sm70_out_meta",

@@ -620,6 +620,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
            vllm::sm70::with_policy(&awq_sm70_prepare_compact));
 
   ops.def(
+      "awq_sm70_prepare_batched_compact(Tensor _kernel, Tensor _scaling_factors, "
+      "Tensor _zeros, int group_size, bool interleave_gated_silu, str? "
+      "native_policy=None ) -> "
+      "Tensor[]");
+  ops.impl("awq_sm70_prepare_batched_compact", torch::kCUDA,
+           vllm::sm70::with_policy(&awq_sm70_prepare_batched_compact));
+
+  ops.def(
       "awq_sm70_dequantize_out(Tensor(a!) out, Tensor _kernel, "
       "Tensor _scaling_factors, int group_size, str? native_policy=None ) -> "
       "()");

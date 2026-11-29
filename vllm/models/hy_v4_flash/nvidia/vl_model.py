@@ -181,16 +181,10 @@ class HYV4FlashVLForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
-    @staticmethod
-    def skip_checkpoint_weight(name: str) -> bool:
-        # get_all_weights asks the top module. The tower is a parameter here,
-        # so vit.* stays in this loader. Engram tables and dfly follow the
-        # text class: the tables are read by _load_engram_tables, and dfly
-        # is not a parameter of this port. Any other name still has to match
-        # a parameter or the load raises.
+    def skip_checkpoint_weight(self, name: str) -> bool:
         if name.startswith("vit."):
             return False
-        return HYV4FlashForCausalLM.skip_checkpoint_weight(name)
+        return self.language_model.skip_checkpoint_weight(name)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         vision: list[tuple[str, torch.Tensor]] = []

@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted for 1Cat from Leonccaa/ReVolta v0.2.0rc13 (8b49690a3).
@@ -5,7 +6,11 @@
 
 import json
 from collections.abc import Iterable
+import mmap
+import struct
 from pathlib import Path
+
+import numpy as np
 from typing import Any
 
 import regex as re
@@ -322,6 +327,7 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         self.token_lookback_depth = self.model.token_lookback_depth
         self.checkpoint_model_config = vllm_config.model_config
         self.checkpoint_cache_dir = vllm_config.load_config.download_dir
+        self._fast_awq_expert_plan = self._build_fast_awq_expert_plan()
 
     def forward(
         self,
@@ -339,11 +345,240 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
             lookback_token_ids,
         )
 
-    @staticmethod
-    def skip_checkpoint_weight(name: str) -> bool:
-        return name.startswith(_SKIP_PREFIXES) or name.endswith(
-            (_ENGRAM_WEIGHT, _ENGRAM_WEIGHT + "_scale_inv")
+    _AWQ_EXPERT_KEY = re.compile(
+        r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\."
+        r"(gate_proj|up_proj|down_proj)\.(qweight|scales|qzeros)$"
+    )
+
+    def _build_fast_awq_expert_plan(self) -> dict[int, tuple[Path, int]] | None:
+        """Detect indexed AWQ routed-expert shards that can be TP-sliced in parallel."""
+        if os.environ.get("HY4_FAST_AWQ_LOAD", "1") == "0":
+            return None
+        config = self.checkpoint_model_config
+        if config is None:
+            return None
+        try:
+            index_path = cached_file(
+                config.model,
+                SAFE_WEIGHTS_INDEX_NAME,
+                cache_dir=self.checkpoint_cache_dir,
+                revision=config.revision,
+            )
+        except Exception:
+            return None
+        if not index_path:
+            return None
+        index = Path(index_path)
+        if not index.is_file():
+            return None
+        try:
+            weight_map = json.loads(index.read_text()).get("weight_map") or {}
+        except Exception:
+            return None
+        plan: dict[int, tuple[Path, int]] = {}
+        for idx, layer in enumerate(self.model.layers):
+            mlp = getattr(layer, "mlp", None)
+            if not isinstance(mlp, HYV4FlashMoE):
+                continue
+            experts = mlp.experts
+            if getattr(experts, "ep_size", 1) != 1:
+                return None
+            if not all(
+                hasattr(experts, attr)
+                for attr in (
+                    "w13_qweight",
+                    "w13_scales",
+                    "w13_qzeros",
+                    "w2_qweight",
+                    "w2_scales",
+                    "w2_qzeros",
+                )
+            ):
+                return None
+            num_experts = int(experts.w13_qweight.shape[0])
+            probe = f"model.layers.{idx}.mlp.experts.0.gate_proj.qweight"
+            shard_name = weight_map.get(probe)
+            if not shard_name:
+                return None
+            shard_path = index.parent / shard_name
+            if not shard_path.is_file():
+                return None
+            # Verify all experts for this layer live in this shard.
+            last_probe = (
+                f"model.layers.{idx}.mlp.experts.{num_experts - 1}.down_proj.qzeros"
+            )
+            if weight_map.get(last_probe) != shard_name:
+                return None
+            plan[idx] = (shard_path, num_experts)
+        return plan if plan else None
+
+    def _load_awq_routed_experts(self) -> set[str]:
+        plan = getattr(self, "_fast_awq_expert_plan", None)
+        if not plan:
+            return set()
+        from concurrent.futures import ThreadPoolExecutor
+
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
         )
+
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+
+        items = []
+        for idx, (shard_path, num_experts) in sorted(plan.items()):
+            experts = self.model.layers[idx].mlp.experts
+            items.append((
+                idx,
+                shard_path,
+                num_experts,
+                tuple(experts.w13_qweight.shape),
+                tuple(experts.w13_scales.shape),
+                tuple(experts.w13_qzeros.shape),
+                tuple(experts.w2_qweight.shape),
+                tuple(experts.w2_scales.shape),
+                tuple(experts.w2_qzeros.shape),
+            ))
+
+        def _read_layer(item):
+            (
+                idx,
+                shard_path,
+                E,
+                s_w13_qw,
+                s_w13_sc,
+                s_w13_qz,
+                s_w2_qw,
+                s_w2_sc,
+                s_w2_qz,
+            ) = item
+            k_in = s_w13_qw[1]
+            g_in = s_w13_sc[1]
+            half_q = s_w13_qw[2] // 2
+            half_s = s_w13_sc[2] // 2
+            full_q_cols = half_q * tp_size
+            full_s_cols = half_s * tp_size
+            q_lo, q_hi = tp_rank * half_q, (tp_rank + 1) * half_q
+            s_lo, s_hi = tp_rank * half_s, (tp_rank + 1) * half_s
+
+            d_rows = s_w2_qw[1]
+            d_cols_q = s_w2_qw[2]
+            dg_rows = s_w2_sc[1]
+            d_cols_s = s_w2_sc[2]
+            full_d_rows = d_rows * tp_size
+            full_dg_rows = dg_rows * tp_size
+            d_lo, d_hi = tp_rank * d_rows, (tp_rank + 1) * d_rows
+            dg_lo, dg_hi = tp_rank * dg_rows, (tp_rank + 1) * dg_rows
+
+            w13_qw = np.empty(s_w13_qw, dtype=np.int32)
+            w13_sc = np.empty(s_w13_sc, dtype=np.float16)
+            w13_qz = np.empty(s_w13_qz, dtype=np.int32)
+            w2_qw = np.empty(s_w2_qw, dtype=np.int32)
+            w2_sc = np.empty(s_w2_sc, dtype=np.float16)
+            w2_qz = np.empty(s_w2_qz, dtype=np.int32)
+
+            pfx = f"model.layers.{idx}.mlp.experts."
+            with shard_path.open("rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hdr_len))
+                base = 8 + hdr_len
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    mv = memoryview(mm)
+                    for e in range(E):
+                        ep = f"{pfx}{e}."
+                        lo, hi = hdr[ep + "gate_proj.qweight"]["data_offsets"]
+                        w13_qw[e, :, :half_q] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(k_in, full_q_cols)[:, q_lo:q_hi]
+                        lo, hi = hdr[ep + "up_proj.qweight"]["data_offsets"]
+                        w13_qw[e, :, half_q:] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(k_in, full_q_cols)[:, q_lo:q_hi]
+
+                        lo, hi = hdr[ep + "gate_proj.scales"]["data_offsets"]
+                        w13_sc[e, :, :half_s] = np.frombuffer(
+                            mv[base + lo : base + hi], np.float16
+                        ).reshape(g_in, full_s_cols)[:, s_lo:s_hi]
+                        lo, hi = hdr[ep + "up_proj.scales"]["data_offsets"]
+                        w13_sc[e, :, half_s:] = np.frombuffer(
+                            mv[base + lo : base + hi], np.float16
+                        ).reshape(g_in, full_s_cols)[:, s_lo:s_hi]
+
+                        lo, hi = hdr[ep + "gate_proj.qzeros"]["data_offsets"]
+                        w13_qz[e, :, :half_q] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(g_in, full_q_cols)[:, q_lo:q_hi]
+                        lo, hi = hdr[ep + "up_proj.qzeros"]["data_offsets"]
+                        w13_qz[e, :, half_q:] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(g_in, full_q_cols)[:, q_lo:q_hi]
+
+                        lo, hi = hdr[ep + "down_proj.qweight"]["data_offsets"]
+                        w2_qw[e] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(full_d_rows, d_cols_q)[d_lo:d_hi, :]
+
+                        lo, hi = hdr[ep + "down_proj.scales"]["data_offsets"]
+                        w2_sc[e] = np.frombuffer(
+                            mv[base + lo : base + hi], np.float16
+                        ).reshape(full_dg_rows, d_cols_s)[dg_lo:dg_hi, :]
+
+                        lo, hi = hdr[ep + "down_proj.qzeros"]["data_offsets"]
+                        w2_qz[e] = np.frombuffer(
+                            mv[base + lo : base + hi], np.int32
+                        ).reshape(full_dg_rows, d_cols_q)[dg_lo:dg_hi, :]
+                    mv.release()
+                finally:
+                    mm.close()
+            return idx, (
+                torch.from_numpy(w13_qw),
+                torch.from_numpy(w13_sc),
+                torch.from_numpy(w13_qz),
+                torch.from_numpy(w2_qw),
+                torch.from_numpy(w2_sc),
+                torch.from_numpy(w2_qz),
+            )
+
+        loaded: set[str] = set()
+        # Stream results on main thread into GPU/CPU params while 4 workers
+        # read & slice shards in parallel (bounded memory, zero CUDA calls in threads).
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for idx, (w13_qw, w13_sc, w13_qz, w2_qw, w2_sc, w2_qz) in pool.map(
+                _read_layer, items
+            ):
+                experts = self.model.layers[idx].mlp.experts
+                experts.w13_qweight.data.copy_(w13_qw, non_blocking=True)
+                experts.w13_scales.data.copy_(w13_sc, non_blocking=True)
+                experts.w13_qzeros.data.copy_(w13_qz, non_blocking=True)
+                experts.w2_qweight.data.copy_(w2_qw, non_blocking=True)
+                experts.w2_scales.data.copy_(w2_sc, non_blocking=True)
+                experts.w2_qzeros.data.copy_(w2_qz, non_blocking=True)
+                for suffix in (
+                    "w13_qweight",
+                    "w13_scales",
+                    "w13_qzeros",
+                    "w2_qweight",
+                    "w2_scales",
+                    "w2_qzeros",
+                ):
+                    loaded.add(f"model.layers.{idx}.mlp.experts.{suffix}")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return loaded
+
+    def skip_checkpoint_weight(self, name: str) -> bool:
+        if name.startswith(_SKIP_PREFIXES) or name.endswith(
+            (_ENGRAM_WEIGHT, _ENGRAM_WEIGHT + "_scale_inv")
+        ):
+            return True
+        plan = getattr(self, "_fast_awq_expert_plan", None)
+        if plan and ".mlp.experts." in name:
+            m = self._AWQ_EXPERT_KEY.match(name)
+            if m and int(m.group(1)) in plan:
+                return True
+        return False
 
     def _load_engram_tables(self) -> None:
         if not self.model.engram_indices:
@@ -374,6 +609,7 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         )
         if unexpected:
             raise ValueError(f"Unexpected Engram table weights: {unexpected}")
+        tasks = []
         for layer_idx in self.model.engram_indices:
             name = f"model.layers.{layer_idx}{_ENGRAM_WEIGHT}"
             if name + "_scale_inv" not in weight_map:
@@ -381,12 +617,39 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
                     "Engram tables require FP8 weights and BF16 row scales"
                 )
             path = index.parent / weight_map[name]
-            self.model.layers[
-                layer_idx
-            ].engram_layer.multi_head_embedding.load_from_safetensors(str(path), name)
+            tasks.append((layer_idx, str(path), name))
+
+        if len(tasks) <= 1:
+            for layer_idx, path_str, name in tasks:
+                self.model.layers[
+                    layer_idx
+                ].engram_layer.multi_head_embedding.load_from_safetensors(
+                    path_str, name
+                )
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _load_host(item):
+                layer_idx, path_str, name = item
+                self.model.layers[
+                    layer_idx
+                ].engram_layer.multi_head_embedding.load_host_from_safetensors(
+                    path_str, name
+                )
+
+            # Read/copy all shards in parallel on CPU threads (zero CUDA calls),
+            # then page-lock on the worker's main thread so no worker thread
+            # accidentally creates a spurious CUDA context on device 0.
+            with ThreadPoolExecutor(max_workers=min(len(tasks), 4)) as pool:
+                list(pool.map(_load_host, tasks))
+            for layer_idx, _, _ in tasks:
+                self.model.layers[
+                    layer_idx
+                ].engram_layer.multi_head_embedding._pin_storage()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self, skip_prefixes=list(_SKIP_PREFIXES))
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded |= self._load_awq_routed_experts()
         self._load_engram_tables()
         return loaded

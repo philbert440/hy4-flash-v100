@@ -680,26 +680,59 @@ class AWQSM70MoEMethod(Sm70MoEMethodBase):
         # single-token compact op. This keeps the compact speed path without
         # carrying a second per-expert W13 TurboMind copy.
         w13_interleaved = build_legacy_w13
-        (
-            (w13_tm_weights, w13_tm_scales, w13_meta),
-            (w2_tm_weights, w2_tm_scales, w2_meta),
-        ) = self.weight_codec.prepare_weights(
-            (layer.w13_qweight, layer.w13_scales, layer.w13_qzeros),
-            (layer.w2_qweight, layer.w2_scales, layer.w2_qzeros),
-            self.group_size,
-            compact_metadata=compact_metadata,
-            w13_interleaved=w13_interleaved,
-        )
+        if (
+            compact_metadata
+            and self.weight_codec.name == "AWQ"
+            and hasattr(torch.ops._C, "awq_sm70_prepare_batched_compact")
+            and hasattr(self.weight_codec.operators, "awq_sm70_prepare_batched_compact")
+        ):
+            w13_tm_w, w13_tm_s, w13_m = self.weight_codec.operators.awq_sm70_prepare_batched_compact(
+                layer.w13_qweight,
+                layer.w13_scales,
+                layer.w13_qzeros,
+                self.group_size,
+                w13_interleaved,
+            )
+            w2_tm_w, w2_tm_s, w2_m = self.weight_codec.operators.awq_sm70_prepare_batched_compact(
+                layer.w2_qweight,
+                layer.w2_scales,
+                layer.w2_qzeros,
+                self.group_size,
+                False,
+            )
+            layer.w13_tm_weight = Parameter(w13_tm_w, requires_grad=False)
+            layer.w13_tm_scales = Parameter(w13_tm_s, requires_grad=False)
+            layer.w2_tm_weight = Parameter(w2_tm_w, requires_grad=False)
+            layer.w2_tm_scales = Parameter(w2_tm_s, requires_grad=False)
+            w13_k_ld, w13_q_ld = int(w13_m[0].item()), int(w13_m[1].item())
+            w2_k_ld, w2_q_ld = int(w2_m[0].item()), int(w2_m[1].item())
+        else:
+            (
+                (w13_tm_weights, w13_tm_scales, w13_meta),
+                (w2_tm_weights, w2_tm_scales, w2_meta),
+            ) = self.weight_codec.prepare_weights(
+                (layer.w13_qweight, layer.w13_scales, layer.w13_qzeros),
+                (layer.w2_qweight, layer.w2_scales, layer.w2_qzeros),
+                self.group_size,
+                compact_metadata=compact_metadata,
+                w13_interleaved=w13_interleaved,
+            )
 
-        layer.w13_tm_weight = Parameter(
-            torch.stack(w13_tm_weights), requires_grad=False
-        )
-        layer.w13_tm_scales = Parameter(torch.stack(w13_tm_scales), requires_grad=False)
-        layer.w2_tm_weight = Parameter(torch.stack(w2_tm_weights), requires_grad=False)
-        layer.w2_tm_scales = Parameter(torch.stack(w2_tm_scales), requires_grad=False)
+            layer.w13_tm_weight = Parameter(
+                torch.stack(w13_tm_weights), requires_grad=False
+            )
+            layer.w13_tm_scales = Parameter(
+                torch.stack(w13_tm_scales), requires_grad=False
+            )
+            layer.w2_tm_weight = Parameter(
+                torch.stack(w2_tm_weights), requires_grad=False
+            )
+            layer.w2_tm_scales = Parameter(
+                torch.stack(w2_tm_scales), requires_grad=False
+            )
 
-        w13_k_ld, w13_q_ld = int(w13_meta[0][0].item()), int(w13_meta[0][1].item())
-        w2_k_ld, w2_q_ld = int(w2_meta[0][0].item()), int(w2_meta[0][1].item())
+            w13_k_ld, w13_q_ld = int(w13_meta[0][0].item()), int(w13_meta[0][1].item())
+            w2_k_ld, w2_q_ld = int(w2_meta[0][0].item()), int(w2_meta[0][1].item())
         w13_ptrs = self.native_ops.awq_moe_build_strided_ptrs(
             layer.w13_tm_weight,
             layer.w13_tm_scales,

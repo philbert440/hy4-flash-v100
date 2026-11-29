@@ -2471,6 +2471,51 @@ __global__ void compact_awq_stats_kernel(uint8_t* compact,
   }
 }
 
+__global__ void unpack_awq_qzeros_pack_compact_source_kernel(
+    uint32_t* __restrict__ packed, const half* __restrict__ scales,
+    const int32_t* __restrict__ qzeros, int64_t total_numel, int64_t n,
+    bool interleave) {
+  constexpr int kAwqOrder[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < total_numel) {
+    const int64_t row = idx / n;
+    const int64_t out_c = idx - row * n;
+    const int64_t half_n = n >> 1;
+    const int64_t src_c =
+        interleave ? ((out_c & 1) ? (half_n + (out_c >> 1)) : (out_c >> 1))
+                   : out_c;
+    const int64_t n_pack = n >> 3;
+    const uint32_t qz = static_cast<uint32_t>(
+        qzeros[row * n_pack + (src_c >> 3)]);
+    const uint32_t zero = (qz >> (4 * kAwqOrder[src_c & 7])) & 0xFu;
+    const uint16_t scale_bits = __half_as_ushort(scales[row * n + src_c]);
+    packed[idx] = static_cast<uint32_t>(scale_bits) | (zero << 16);
+  }
+}
+
+__global__ void interleave_transpose_u16_kernel(
+    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, int64_t k,
+    int64_t n, bool interleave, bool do_transpose) {
+  const int64_t total = k * n;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < total) {
+    const int64_t r = idx / n;
+    const int64_t out_c = idx - r * n;
+    const int64_t half_n = n >> 1;
+    const int64_t src_c =
+        interleave ? ((out_c & 1) ? (half_n + (out_c >> 1)) : (out_c >> 1))
+                   : out_c;
+    const uint16_t val = src[r * n + src_c];
+    if (do_transpose) {
+      dst[out_c * k + r] = val;
+    } else {
+      dst[r * n + out_c] = val;
+    }
+  }
+}
+
 namespace {
 
 bool gguf_uses_bitplanes(int bits) {
@@ -3553,6 +3598,187 @@ std::vector<torch::Tensor> awq_sm70_prepare_compact(
     int64_t group_size, bool interleave_gated_silu) {
   return awq_sm70_prepare_impl(qweight, scales, qzeros, group_size,
                                interleave_gated_silu, true);
+}
+
+std::vector<torch::Tensor> awq_sm70_prepare_batched_compact(
+    torch::Tensor qweight, torch::Tensor scales, torch::Tensor qzeros,
+    int64_t group_size, bool interleave_gated_silu) {
+  TORCH_CHECK(qweight.is_cuda() && scales.is_cuda() && qzeros.is_cuda(),
+              "awq_sm70_prepare_batched_compact requires CUDA tensors.");
+  TORCH_CHECK(qweight.dim() == 3 && scales.dim() == 3 && qzeros.dim() == 3,
+              "awq_sm70_prepare_batched_compact requires 3D [E, ...] tensors.");
+  TORCH_CHECK(qweight.scalar_type() == torch::kInt32 &&
+                  qzeros.scalar_type() == torch::kInt32 &&
+                  scales.scalar_type() == torch::kFloat16,
+              "awq_sm70_prepare_batched_compact dtype mismatch.");
+
+  qweight = qweight.contiguous();
+  scales = scales.contiguous();
+  qzeros = qzeros.contiguous();
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(qweight));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  const int64_t num_experts = qweight.size(0);
+  const int64_t k = qweight.size(1);
+  const int64_t n_pack = qweight.size(2);
+  const int64_t n = n_pack * 8;
+  const int64_t num_groups = scales.size(1);
+
+  TORCH_CHECK(scales.size(0) == num_experts && scales.size(2) == n,
+              "awq_sm70_prepare_batched_compact: scales shape mismatch.");
+  TORCH_CHECK(qzeros.size(0) == num_experts && qzeros.size(1) == num_groups &&
+                  qzeros.size(2) == n_pack,
+              "awq_sm70_prepare_batched_compact: qzeros shape mismatch.");
+  TORCH_CHECK(k % 8 == 0 && n % 8 == 0,
+              "awq_sm70_prepare_batched_compact: K and N must be multiples of 8.");
+  TORCH_CHECK(num_groups > 0 && k % num_groups == 0,
+              "awq_sm70_prepare_batched_compact: K not divisible by num_groups.");
+
+  if (group_size <= 0) {
+    group_size = k / num_groups;
+  }
+  TORCH_CHECK(k / num_groups == group_size,
+              "awq_sm70_prepare_batched_compact: group_size mismatch.");
+  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+              "awq_sm70_prepare_batched_compact: unsupported group_size.");
+
+  const bool grouped = (group_size != k);
+  const auto converters = turbomind::gemm::GetConverters(
+      turbomind::kHalf, turbomind::kUint4, turbomind::kHalf, grouped, 70);
+  const auto* conv_w = converters[0];
+  const auto* conv_s = converters[1];
+  TORCH_CHECK(conv_w && conv_s,
+              "awq_sm70_prepare_batched_compact: no compatible TurboMind converters.");
+
+  const auto order_w = conv_w->order;
+  const bool is_A_w = turbomind::gemm::get_operand_tag(conv_w->pack) ==
+                      turbomind::gemm::OPERAND_A;
+  const bool is_B_w = !is_A_w;
+
+  turbomind::gemm::MatrixLayout w_desc{
+      turbomind::kHalf,
+      order_w,
+      static_cast<int>(n),
+      static_cast<int>(k),
+      order_w == turbomind::gemm::kRowMajor ? static_cast<int>(k)
+                                            : static_cast<int>(n),
+  };
+  if (is_B_w) {
+    std::swap(w_desc.rows, w_desc.cols);
+    w_desc.order = ~w_desc.order;
+  }
+  turbomind::gemm::MatrixLayout k_desc = w_desc;
+  k_desc.type = turbomind::data_type_v<turbomind::uint4_t>;
+  k_desc.pack = conv_w->pack;
+  if (is_A_w) {
+    k_desc = turbomind::gemm::transpose(k_desc);
+  }
+
+  const auto order_s = conv_s->order;
+  const bool is_A_s = turbomind::gemm::get_operand_tag(conv_s->pack) ==
+                      turbomind::gemm::OPERAND_U;
+  const bool is_B_s = !is_A_s;
+  turbomind::gemm::MatrixLayout s_desc{
+      turbomind::kUint32, order_s, static_cast<int>(n),
+      static_cast<int>(num_groups), static_cast<int>(n),
+  };
+  if (is_B_s) {
+    std::swap(s_desc.rows, s_desc.cols);
+    s_desc.order = ~s_desc.order;
+  }
+  turbomind::gemm::MatrixLayout q_desc = s_desc;
+  q_desc.pack = conv_s->pack;
+  if (is_A_s) {
+    q_desc = turbomind::gemm::transpose(q_desc);
+  }
+
+  const auto dev = qweight.device();
+  auto tm_weight = torch::empty_like(qweight);
+  auto source_stats = torch::empty(
+      {num_experts, num_groups, n},
+      torch::TensorOptions().device(dev).dtype(torch::kInt32));
+  auto tm_stats = torch::empty(
+      {num_experts, num_groups, n},
+      torch::TensorOptions().device(dev).dtype(torch::kInt32));
+
+  constexpr int kThreads = 256;
+  const int64_t total_stats = num_experts * num_groups * n;
+  {
+    const int blocks =
+        static_cast<int>((total_stats + kThreads - 1) / kThreads);
+    unpack_awq_qzeros_pack_compact_source_kernel<<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(source_stats.data_ptr<int32_t>()),
+        reinterpret_cast<const half*>(scales.data_ptr<at::Half>()),
+        qzeros.data_ptr<int32_t>(), total_stats, n, interleave_gated_silu);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  // Reusable per-expert scratch buffers (allocated once for all E experts).
+  auto packed_weight = torch::empty(
+      {k, n_pack}, torch::TensorOptions().device(dev).dtype(torch::kInt32));
+  auto tmp_u16 = torch::empty(
+      {k, n}, torch::TensorOptions().device(dev).dtype(torch::kInt16));
+  const bool do_transpose = (order_w == turbomind::gemm::kRowMajor);
+  const bool need_u16_conv = interleave_gated_silu || do_transpose;
+  torch::Tensor tmp_u16_conv;
+  if (need_u16_conv) {
+    tmp_u16_conv = torch::empty(
+        {k * n}, torch::TensorOptions().device(dev).dtype(torch::kInt16));
+  }
+  const int w_blocks = static_cast<int>((k * n + kThreads - 1) / kThreads);
+
+  const int32_t* qw_base = qweight.data_ptr<int32_t>();
+  int32_t* tmw_base = tm_weight.data_ptr<int32_t>();
+  const int32_t* src_s_base = source_stats.data_ptr<int32_t>();
+  int32_t* tms_base = tm_stats.data_ptr<int32_t>();
+  const int64_t w_stride = k * n_pack;
+  const int64_t s_stride = num_groups * n;
+
+  for (int64_t e = 0; e < num_experts; ++e) {
+    turbomind::unpack_awq_gemm(
+        reinterpret_cast<turbomind::uint4_t*>(packed_weight.data_ptr<int>()),
+        reinterpret_cast<const turbomind::uint4_t*>(qw_base + e * w_stride),
+        static_cast<int>(k), static_cast<int>(n), stream);
+    turbomind::extend_to_u16(
+        reinterpret_cast<uint16_t*>(tmp_u16.data_ptr<int16_t>()),
+        reinterpret_cast<const turbomind::uint4_t*>(
+            packed_weight.data_ptr<int>()),
+        k * n, stream);
+    const void* conv_in_ptr = tmp_u16.data_ptr();
+    if (need_u16_conv) {
+      interleave_transpose_u16_kernel<<<w_blocks, kThreads, 0, stream>>>(
+          reinterpret_cast<uint16_t*>(tmp_u16_conv.data_ptr<int16_t>()),
+          reinterpret_cast<const uint16_t*>(tmp_u16.data_ptr<int16_t>()), k, n,
+          interleave_gated_silu, do_transpose);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      conv_in_ptr = tmp_u16_conv.data_ptr();
+    }
+    TORCH_CHECK(conv_w->Convert(conv_in_ptr, w_desc, tmw_base + e * w_stride,
+                                k_desc, stream) == 0,
+                "awq_sm70_prepare_batched_compact: weight conversion failed.");
+    TORCH_CHECK(conv_s->Convert(src_s_base + e * s_stride, s_desc,
+                                tms_base + e * s_stride, q_desc, stream) == 0,
+                "awq_sm70_prepare_batched_compact: scale conversion failed.");
+  }
+
+  auto tm_scales = torch::empty(
+      {num_experts, num_groups, n, 3},
+      torch::TensorOptions().device(dev).dtype(torch::kUInt8));
+  {
+    const int blocks =
+        static_cast<int>((total_stats + kThreads - 1) / kThreads);
+    compact_awq_stats_kernel<<<blocks, kThreads, 0, stream>>>(
+        tm_scales.data_ptr<uint8_t>(),
+        reinterpret_cast<const uint32_t*>(tm_stats.data_ptr<int32_t>()),
+        total_stats);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  auto meta = torch::empty({2}, torch::TensorOptions().dtype(torch::kInt64));
+  meta.index_put_({0}, k_desc.ld);
+  meta.index_put_({1}, -q_desc.ld);
+  return {tm_weight, tm_scales, meta};
 }
 
 std::vector<torch::Tensor> uint4_sm70_prepare(torch::Tensor qweight,
@@ -6227,6 +6453,13 @@ std::vector<torch::Tensor> awq_sm70_prepare_compact(
     torch::Tensor _kernel, torch::Tensor _scaling_factors, torch::Tensor _zeros,
     int64_t group_size, bool interleave_gated_silu) {
   return vllm::awq_sm70::awq_sm70_prepare_compact(
+      _kernel, _scaling_factors, _zeros, group_size, interleave_gated_silu);
+}
+
+std::vector<torch::Tensor> awq_sm70_prepare_batched_compact(
+    torch::Tensor _kernel, torch::Tensor _scaling_factors, torch::Tensor _zeros,
+    int64_t group_size, bool interleave_gated_silu) {
+  return vllm::awq_sm70::awq_sm70_prepare_batched_compact(
       _kernel, _scaling_factors, _zeros, group_size, interleave_gated_silu);
 }
 
