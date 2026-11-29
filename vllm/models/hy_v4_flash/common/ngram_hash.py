@@ -175,6 +175,29 @@ def hash_ngrams_triton(
     ):
         raise ValueError("Invalid output buffer for the Engram hash kernel")
     if num_tokens:
+        try:
+            from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                load_hy4_sm70_operator,
+            )
+
+            load_hy4_sm70_operator("engram_hash_ids_sm70")
+            if hasattr(torch.ops.hy4_sm70, "engram_hash_ids_sm70"):
+                torch.ops.hy4_sm70.engram_hash_ids_sm70(
+                    input_ids.contiguous(),
+                    query_start_loc.contiguous(),
+                    lookback.contiguous(),
+                    token_maps.contiguous(),
+                    map_sizes.contiguous(),
+                    multipliers.contiguous(),
+                    primes.contiguous(),
+                    offsets.contiguous(),
+                    out,
+                    int(num_actual_tokens),
+                    int(pad_token_id),
+                )
+                return out
+        except Exception:
+            pass
         _hash_ids_kernel[(triton.cdiv(num_tokens, 32), num_layers)](
             input_ids,
             query_start_loc,

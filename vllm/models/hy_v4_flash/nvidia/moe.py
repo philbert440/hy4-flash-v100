@@ -288,7 +288,7 @@ class HYV4FlashMoE(HYV4MoEFused):
             and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim == 2
-            and 1 <= x.shape[0] <= 24
+            and 1 <= x.shape[0] <= 64
             and x.shape[1] == 3072
             and x.is_contiguous()
             and x.storage_offset() % 8 == 0
@@ -448,7 +448,7 @@ class HYV4FlashMoE(HYV4MoEFused):
                     return reduce_norm(shared, self.combine_output_norm, routed)
                 if (
                     self.shared_experts is not None
-                    and 9 <= hidden_states.shape[0] <= 24
+                    and 9 <= hidden_states.shape[0] <= 64
                     and self._can_use_moe_entry(hidden_states)
                 ):
                     experts.ensure_moe_quant_config_init()

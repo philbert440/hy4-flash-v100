@@ -100,6 +100,16 @@ def select_history(
         torch.ops.hy4_idx_tc.dcp_select_pack(
             logits, lengths, packed, group.world_size, group.rank_in_group
         )
+        if rows <= 32 and hasattr(torch.ops.hy4_idx_tc, "dcp_p2p_merge_sort_w2"):
+            from .dcp_p2p import get_dcp_p2p_ptrs
+
+            ptrs = get_dcp_p2p_ptrs(group)
+            if ptrs is not None:
+                out = logits.new_empty((rows, TOPK - 1), dtype=torch.int32)
+                torch.ops.hy4_idx_tc.dcp_p2p_merge_sort_w2(
+                    packed, out, ptrs[0], ptrs[1], group.rank_in_group
+                )
+                return out
         gathered = group.all_gather(packed, dim=1)
         out = logits.new_empty((rows, TOPK - 1), dtype=torch.int32)
         torch.ops.hy4_idx_tc.dcp_merge_sort_w2(gathered, out)

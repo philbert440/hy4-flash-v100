@@ -638,7 +638,7 @@ class HYV4FlashAttention(HYV4FlashMLA):
                     local_len = (
                         length + self.dcp_world - 1 - self.dcp_rank
                     ) // self.dcp_world
-                    if use_h16:
+                    if use_h16 and (not self._pf_dsa_union or local_len > 16384):
                         torch.ops.hy4_f7_attn.paged_prefill_h16_dcp_sm70(
                             q_all[begin:end],
                             cache,
@@ -795,8 +795,10 @@ class HYV4FlashAttention(HYV4FlashMLA):
             if step is not None:
                 step.capture(self.layer_idx, cache, indices[:, :local_width], counts)
         if self.dcp_group is not None:
+            from .dcp_p2p import dcp_allgather_q
+
             indices = indices[:, :local_width]
-            q = self.dcp_group.all_gather(q[:tokens].contiguous(), dim=1)
+            q = dcp_allgather_q(q[:tokens], self.dcp_group)
             lse = q.new_empty(q.shape[:2], dtype=torch.float32)
             sinks = None
         else:
@@ -881,6 +883,92 @@ class HYV4FlashAttention(HYV4FlashMLA):
                     legacy_max_splits=self._decode_workspace_specs[0][0][2],
                 )
                 return gated, True
+            if (
+                single_decode
+                and self.dcp_group is not None
+                and self._dcp_fused_merge
+                and self._dcp_splitk_cuda
+                and cache.dtype == torch.uint8
+                and cache.shape[-1] == 656
+                and 1 <= tokens <= 24
+                and q.shape[1] == 16
+                and q.shape[2] == 576
+            ):
+                from .dcp_p2p import get_dcp_p2p_ptrs
+
+                p2p_ptrs = get_dcp_p2p_ptrs(self.dcp_group)
+                if p2p_ptrs is not None and hasattr(
+                    torch.ops.hy4_f7_attn, "dcp_merge_p2p_push_fp16_sm70"
+                ):
+                    specs = self._decode_workspace_specs
+                    if tokens > specs[0][0][0]:
+                        specs = decode_workspace_specs(
+                            tokens, q.shape[1], indices.shape[1], self.kv_lora_rank
+                        )
+                    state, acc = current_workspace_manager().get_simultaneous(*specs)
+                    splits = acc.shape[-2]
+                    slots_c = indices if indices.stride(-1) == 1 else indices.contiguous()
+                    counts_c = counts if counts.is_contiguous() else counts.contiguous()
+                    torch.ops.hy4_f7_attn.attn_splitk_sm70(
+                        q[:tokens],
+                        cache,
+                        None,
+                        slots_c,
+                        counts_c,
+                        state,
+                        acc,
+                        float(self.scaling),
+                        splits,
+                        0,
+                        False,
+                        True,
+                        False,
+                    )
+                    torch.ops.hy4_f7_attn.dcp_merge_p2p_push_fp16_sm70(
+                        state,
+                        acc,
+                        counts_c,
+                        splits,
+                        p2p_ptrs[0],
+                        p2p_ptrs[1],
+                        self.dcp_rank,
+                    )
+                    if (
+                        w_uv is not None
+                        and w_uv.is_cuda
+                        and w_uv.dtype == torch.uint8
+                        and w_uv.is_contiguous()
+                        and self._attn3_w8_merge
+                    ):
+                        gate_tok = (
+                            gate_sig[:tokens]
+                            if gate_sig is not None
+                            else torch.sigmoid(self.linear_gate(hidden_states[:tokens])[0])
+                        )
+                        if not gate_tok.is_contiguous():
+                            gate_tok = gate_tok.contiguous()
+                        o_lat = get_f7_attn_scratch(q.device)["o_latent"]
+                        gated = q.new_empty((tokens, 8, self.v_head_dim))
+                        torch.ops.hy4_f7_attn.dcp_p2p_combine_v_gate_w8_sm70(
+                            self.learnable_sink_param,
+                            w_uv,
+                            gate_tok,
+                            o_lat,
+                            gated,
+                            p2p_ptrs[0],
+                            p2p_ptrs[1],
+                            self.dcp_rank,
+                        )
+                        return gated.flatten(1), True
+                    latent = q.new_empty((tokens, 8, self.kv_lora_rank))
+                    torch.ops.hy4_f7_attn.dcp_p2p_combine_sink_fp16_sm70(
+                        self.learnable_sink_param,
+                        latent,
+                        p2p_ptrs[0],
+                        p2p_ptrs[1],
+                        self.dcp_rank,
+                    )
+                    return latent, False
             latent = self._read_cache(
                 q[:tokens],
                 cache,
@@ -1169,6 +1257,9 @@ class HYV4FlashAttention(HYV4FlashMLA):
 
     def _profile_dcp(self, q: torch.Tensor) -> None:
         assert self.dcp_group is not None and self.indexer is not None
+        from .dcp_p2p import init_dcp_p2p
+
+        init_dcp_p2p(self.dcp_group)
         # The profile has no cache. Exercise the real exchanges with empty
         # partials and keep gathered Q live until A2A scratch has been used.
         gathered = self.dcp_group.all_gather(q.contiguous(), dim=1)
@@ -1249,13 +1340,13 @@ class HYV4FlashAttention(HYV4FlashMLA):
                 and tokens > 0
                 and (main.decode or is_verify_graph)
                 and main.verification is None
-                and self.dcp_world == 1
                 and cache.dtype == torch.uint8
                 and cache.shape[-1] == F7_FP8_DS_MLA_BYTES
                 and cache.stride(-1) == 1
             ):
                 prep_writes_indices = (
-                    main.decode
+                    self.dcp_world == 1
+                    and main.decode
                     and not is_verify_graph
                     and not self._capture_dfly
                     and (self.is_window_layer or self._bypass_index_history())

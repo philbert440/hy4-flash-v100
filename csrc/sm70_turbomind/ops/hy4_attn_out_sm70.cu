@@ -17,6 +17,7 @@
 //     (volatile float*).
 
 #include "hy4_w8_sm70.cuh"
+#include "hy4_dcp_p2p_sm70.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -3685,13 +3686,15 @@ hy4_paged_prefill_h16_dcp(const PagedPrefillH16DcpParams p) {
   const int quad = (lane >> 2) & 3;
   const int frag = (lane & 3) + ((lane & 16) ? 4 : 0);
 
-  __shared__ __align__(16) half keys[Tile][KeyStride];
-  __shared__ volatile float scores[2][4][8][Tile];
-  __shared__ volatile float rope_scores[2][4][8][Tile];
-  __shared__ __align__(16) half probs[16][Tile];
+  __shared__ __align__(16) half keys[Tile][KeyStride];      // 18,944 B
+  __shared__ __align__(16) uint2 v_t[Tile / 4][kKvRank + 8]; // 16,640 B (transposed V for LDS.64 PV!)
+  __shared__ volatile float scores[2][4][8][Tile];          //  4,096 B
+  __shared__ volatile float rope_scores[2][4][8][Tile];     //  4,096 B
+  __shared__ __align__(16) half probs[16][Tile];            //    512 B
   __shared__ float rescale[16];
   __shared__ float inv_denominator[16];
-  __shared__ int8_t slot_ok[Tile];
+  __shared__ const char* s_src[Tile];
+  __shared__ int8_t slot_ok[Tile];                          // Total SMEM = 44.5 KiB <= 48 KiB (2 CTAs/SM!)
 
   const int h_all = tid / Tile;  // 0..15
   const int n = tid % Tile;      // 0..15
@@ -3714,11 +3717,11 @@ hy4_paged_prefill_h16_dcp(const PagedPrefillH16DcpParams p) {
     // Compact logical layout: if first entry of tile is -1, all remaining are -1.
     if (__ldg(lrow + start * p.dcp_world + p.dcp_rank) < 0) break;
 
-#pragma unroll 1
-    for (int j = warp; j < Tile; j += 8) {
-      const int lj = start + j;
+    // Resolve 16 KV cache pointers once per tile.
+    if (tid < Tile) {
+      const int lj = start + tid;
       const char* src = nullptr;
-      int ok = 0;
+      int8_t ok = 0;
       if (lj < p.local_width) {
         const int gpos = __ldg(lrow + lj * p.dcp_world + p.dcp_rank);
         if (gpos >= 0) {
@@ -3731,33 +3734,72 @@ hy4_paged_prefill_h16_dcp(const PagedPrefillH16DcpParams p) {
                 static_cast<int64_t>(off) * p.cache_row_bytes;
         }
       }
-      if (lane == 0) slot_ok[j] = static_cast<int8_t>(ok);
+      s_src[tid] = src;
+      slot_ok[tid] = ok;
+    }
+    __syncthreads();
+
+    // Coalesced 4-key x 128-dim load + FP8 decode + in-register 4x4 PRMT transpose to v_t!
+    // 16 tasks = 4 key-groups (jg=0..3) x 4 scale-chunks (cg=0..3) across 8 warps (2 tasks/warp).
+#pragma unroll 1
+    for (int task = warp; task < 16; task += 8) {
+      const int jg = task >> 2;
+      const int cg = task & 3;
+      const int j0 = jg * 4;
+      const int d_base = cg * 128 + lane * 4;
+      const char* s0 = s_src[j0 + 0];
+      const char* s1 = s_src[j0 + 1];
+      const char* s2 = s_src[j0 + 2];
+      const char* s3 = s_src[j0 + 3];
+      uint2 h0, h1, h2, h3;
       if constexpr (IsFp8) {
-        uint4 codes = {};
-        uint32_t rope = 0;
-        float sc = 0.f;
-        if (src) {
-          codes = __ldg(reinterpret_cast<const uint4*>(src) + lane);
-          sc = __ldg(reinterpret_cast<const float*>(src + kKvRank) + (lane >> 3));
-          rope = __ldg(reinterpret_cast<const uint32_t*>(src + kKvRank + 16) + lane);
+        const uint32_t w0 = s0 ? __ldg(reinterpret_cast<const uint32_t*>(s0 + d_base)) : 0u;
+        const uint32_t w1 = s1 ? __ldg(reinterpret_cast<const uint32_t*>(s1 + d_base)) : 0u;
+        const uint32_t w2 = s2 ? __ldg(reinterpret_cast<const uint32_t*>(s2 + d_base)) : 0u;
+        const uint32_t w3 = s3 ? __ldg(reinterpret_cast<const uint32_t*>(s3 + d_base)) : 0u;
+        const float sc0 = s0 ? __ldg(reinterpret_cast<const float*>(s0 + kKvRank) + cg) : 0.f;
+        const float sc1 = s1 ? __ldg(reinterpret_cast<const float*>(s1 + kKvRank) + cg) : 0.f;
+        const float sc2 = s2 ? __ldg(reinterpret_cast<const float*>(s2 + kKvRank) + cg) : 0.f;
+        const float sc3 = s3 ? __ldg(reinterpret_cast<const float*>(s3 + kKvRank) + cg) : 0.f;
+        h0 = decode_legacy_fp8x4<true>(w0, sc0);
+        h1 = decode_legacy_fp8x4<true>(w1, sc1);
+        h2 = decode_legacy_fp8x4<true>(w2, sc2);
+        h3 = decode_legacy_fp8x4<true>(w3, sc3);
+        if (cg == 0) {
+          reinterpret_cast<uint32_t*>(keys[j0 + 0] + kKvRank)[lane] =
+              s0 ? __ldg(reinterpret_cast<const uint32_t*>(s0 + kKvRank + 16) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 1] + kKvRank)[lane] =
+              s1 ? __ldg(reinterpret_cast<const uint32_t*>(s1 + kKvRank + 16) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 2] + kKvRank)[lane] =
+              s2 ? __ldg(reinterpret_cast<const uint32_t*>(s2 + kKvRank + 16) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 3] + kKvRank)[lane] =
+              s3 ? __ldg(reinterpret_cast<const uint32_t*>(s3 + kKvRank + 16) + lane) : 0u;
         }
-        const uint32_t words[] = {codes.x, codes.y, codes.z, codes.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          *reinterpret_cast<uint2*>(&keys[j][lane * 16 + i * 4]) =
-              decode_legacy_fp8x4<true>(words[i], sc);
-        }
-        reinterpret_cast<uint32_t*>(keys[j] + kKvRank)[lane] = rope;
       } else {
-        auto* dst = reinterpret_cast<uint4*>(keys[j]);
-        const auto* packed = reinterpret_cast<const uint4*>(src);
-        dst[lane] = src ? __ldg(packed + lane) : uint4{};
-        dst[lane + 32] = src ? __ldg(packed + lane + 32) : uint4{};
-        if (lane < 8) {
-          reinterpret_cast<uint4*>(keys[j] + kKvRank)[lane] =
-              src ? __ldg(reinterpret_cast<const uint4*>(src + 2 * kKvRank) + lane) : uint4{};
+        h0 = s0 ? __ldg(reinterpret_cast<const uint2*>(s0 + d_base * 2)) : make_uint2(0, 0);
+        h1 = s1 ? __ldg(reinterpret_cast<const uint2*>(s1 + d_base * 2)) : make_uint2(0, 0);
+        h2 = s2 ? __ldg(reinterpret_cast<const uint2*>(s2 + d_base * 2)) : make_uint2(0, 0);
+        h3 = s3 ? __ldg(reinterpret_cast<const uint2*>(s3 + d_base * 2)) : make_uint2(0, 0);
+        if (cg == 0) {
+          reinterpret_cast<uint32_t*>(keys[j0 + 0] + kKvRank)[lane] =
+              s0 ? __ldg(reinterpret_cast<const uint32_t*>(s0 + 2 * kKvRank) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 1] + kKvRank)[lane] =
+              s1 ? __ldg(reinterpret_cast<const uint32_t*>(s1 + 2 * kKvRank) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 2] + kKvRank)[lane] =
+              s2 ? __ldg(reinterpret_cast<const uint32_t*>(s2 + 2 * kKvRank) + lane) : 0u;
+          reinterpret_cast<uint32_t*>(keys[j0 + 3] + kKvRank)[lane] =
+              s3 ? __ldg(reinterpret_cast<const uint32_t*>(s3 + 2 * kKvRank) + lane) : 0u;
         }
       }
+      *reinterpret_cast<uint2*>(&keys[j0 + 0][d_base]) = h0;
+      *reinterpret_cast<uint2*>(&keys[j0 + 1][d_base]) = h1;
+      *reinterpret_cast<uint2*>(&keys[j0 + 2][d_base]) = h2;
+      *reinterpret_cast<uint2*>(&keys[j0 + 3][d_base]) = h3;
+      // Exact 4x4 half transpose via 8 single-cycle PRMT instructions (0 LDS, 0 shuffles!).
+      v_t[jg][d_base + 0] = make_uint2(__byte_perm(h0.x, h1.x, 0x5410u), __byte_perm(h2.x, h3.x, 0x5410u));
+      v_t[jg][d_base + 1] = make_uint2(__byte_perm(h0.x, h1.x, 0x7632u), __byte_perm(h2.x, h3.x, 0x7632u));
+      v_t[jg][d_base + 2] = make_uint2(__byte_perm(h0.y, h1.y, 0x5410u), __byte_perm(h2.y, h3.y, 0x5410u));
+      v_t[jg][d_base + 3] = make_uint2(__byte_perm(h0.y, h1.y, 0x7632u), __byte_perm(h2.y, h3.y, 0x7632u));
     }
     __syncthreads();
 
@@ -3848,27 +3890,27 @@ hy4_paged_prefill_h16_dcp(const PagedPrefillH16DcpParams p) {
       }
     }
     __syncwarp();
-#pragma unroll 1
-    for (int j = 0; j < Tile; j += 4) {
+#pragma unroll
+    for (int jg = 0; jg < Tile / 4; ++jg) {
+      const int j = jg * 4;
       const uint2 a0 = *reinterpret_cast<const uint2*>(&probs[frag][j]);
       const uint2 a1 = *reinterpret_cast<const uint2*>(&probs[8 + frag][j]);
 #pragma unroll
       for (int part = 0; part < 2; ++part) {
         const int d = part * 256 + pv_col + frag;
-        const uint32_t b0 = pack_halves(keys[j][d], keys[j + 1][d]);
-        const uint32_t b1 = pack_halves(keys[j + 2][d], keys[j + 3][d]);
+        const uint2 b = v_t[jg][d];
         if constexpr (PromotePvStep) {
           float s0[8] = {};
-          HY4_F7_OUT_MMA(s0, a0.x, a0.y, b0, b1);
+          HY4_F7_OUT_MMA(s0, a0.x, a0.y, b.x, b.y);
 #pragma unroll
           for (int i = 0; i < 8; ++i) values0[part][i] = __fadd_rn(values0[part][i], s0[i]);
           float s1[8] = {};
-          HY4_F7_OUT_MMA(s1, a1.x, a1.y, b0, b1);
+          HY4_F7_OUT_MMA(s1, a1.x, a1.y, b.x, b.y);
 #pragma unroll
           for (int i = 0; i < 8; ++i) values1[part][i] = __fadd_rn(values1[part][i], s1[i]);
         } else {
-          HY4_F7_OUT_MMA(values0[part], a0.x, a0.y, b0, b1);
-          HY4_F7_OUT_MMA(values1[part], a1.x, a1.y, b0, b1);
+          HY4_F7_OUT_MMA(values0[part], a0.x, a0.y, b.x, b.y);
+          HY4_F7_OUT_MMA(values1[part], a1.x, a1.y, b.x, b.y);
         }
       }
     }
@@ -3971,6 +4013,404 @@ void paged_prefill_h16_dcp_sm70_meta(
     const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
     torch::Tensor&, torch::Tensor&, double, int64_t, int64_t, int64_t) {}
 
+
+// =========================================================================
+// Direct 2-GPU NVLink P2P IPC DCP=2 Decode & DFly2 Kernels (Zero NCCL!)
+// =========================================================================
+
+__device__ __forceinline__ uint4 ld_cg_u4(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+void dcp_p2p_zero_sm70(int64_t local_ptr) {
+  TORCH_CHECK(local_ptr != 0, "dcp_p2p_zero_sm70: null pointer");
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  C10_CUDA_CHECK(cudaMemsetAsync(
+      reinterpret_cast<void*>(local_ptr), 0, hy4_dcp_p2p::kBufBytes, stream));
+  C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void dcp_p2p_zero_sm70_meta(int64_t) {}
+
+// Channel 0: Direct NVLink P2P AllGather of q [B, 8, 576] -> [B, 16, 576] FP16.
+__global__ __launch_bounds__(128, 4) void dcp_p2p_allgather_q_kernel(
+    const uint4* __restrict__ q,
+    uint4* __restrict__ out,
+    int B,
+    int dcp_rank,
+    void* local_base,
+    void* peer_base) {
+  constexpr int kHeadU4 = kKvADim / 8;  // 576 / 8 = 72 uint4s per head
+  const int bid = blockIdx.x;           // 0 .. B*8 - 1
+  const int b = bid >> 3;
+  const int h = bid & 7;
+  const int tid = threadIdx.x;
+
+  auto* local_ctrl = hy4_dcp_p2p::ctrl_of(local_base);
+  auto* peer_ctrl = hy4_dcp_p2p::ctrl_of(peer_base);
+  const uint32_t gen = hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->send_epoch[0]) + 1u;
+  const uint32_t slot = gen & 1u;
+
+  const uint4* src = q + static_cast<int64_t>(bid) * kHeadU4;
+  uint4* peer_dst = hy4_dcp_p2p::ch0_slot(peer_base, slot) + static_cast<int64_t>(bid) * kHeadU4;
+  uint4* out_own = out + static_cast<int64_t>(b * 16 + dcp_rank * 8 + h) * kHeadU4;
+  uint4* out_peer = out + static_cast<int64_t>(b * 16 + (1 - dcp_rank) * 8 + h) * kHeadU4;
+
+  if (tid < kHeadU4) {
+    const uint4 v = __ldg(src + tid);
+    out_own[tid] = v;
+    peer_dst[tid] = v;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    if (atomicAdd(&local_ctrl->cta_done_send[0][slot], 1u) == gridDim.x - 1u) {
+      local_ctrl->cta_done_send[0][slot] = 0u;
+      __threadfence_system();
+      hy4_dcp_p2p::st_rel_sys_u32(&peer_ctrl->ready_epoch[0][slot], gen);
+    }
+    while (hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->ready_epoch[0][slot]) != gen) {
+    }
+  }
+  __syncthreads();
+
+  const uint4* local_recv =
+      hy4_dcp_p2p::ch0_slot(local_base, slot) + static_cast<int64_t>(bid) * kHeadU4;
+  if (tid < kHeadU4) {
+    out_peer[tid] = ld_cg_u4(local_recv + tid);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    if (atomicAdd(&local_ctrl->cta_done_end[0][slot], 1u) == gridDim.x - 1u) {
+      local_ctrl->cta_done_end[0][slot] = 0u;
+      local_ctrl->send_epoch[0] = gen;
+    }
+  }
+}
+
+void dcp_p2p_allgather_q_sm70(
+    const torch::Tensor& q,
+    torch::Tensor& out,
+    int64_t ptr0,
+    int64_t ptr1,
+    int64_t dcp_rank) {
+  const int B = static_cast<int>(q.size(0));
+  TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
+              q.is_contiguous() && q.size(1) == 8 && q.size(2) == kKvADim &&
+              B <= hy4_dcp_p2p::kMaxRows);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kHalf && out.dim() == 3 &&
+              out.is_contiguous() && out.size(0) == B && out.size(1) == 16 &&
+              out.size(2) == kKvADim);
+  TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
+  if (B == 0) return;
+  void* local_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr0 : ptr1);
+  void* peer_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr1 : ptr0);
+  const at::cuda::CUDAGuard guard(q.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dcp_p2p_allgather_q_kernel<<<static_cast<unsigned>(B * 8), 128, 0, stream>>>(
+      reinterpret_cast<const uint4*>(q.const_data_ptr<at::Half>()),
+      reinterpret_cast<uint4*>(out.mutable_data_ptr<at::Half>()),
+      B, static_cast<int>(dcp_rank), local_base, peer_base);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dcp_p2p_allgather_q_sm70_meta(
+    const torch::Tensor&, torch::Tensor&, int64_t, int64_t, int64_t) {}
+
+// Channel 2 Producer: Fused split-K merge -> FP16 latent + FP32 LSE -> own local + peer NVLink P2P push!
+// Eliminates Triton _decode_merge + dcp_a2a_pack_fp16 + ncclDevKernel_SendRecv!
+__global__ __launch_bounds__(64, 8) void dcp_merge_p2p_push_fp16_kernel(
+    const float* __restrict__ state,  // [>=B, 16, ws_splits, 2]
+    const float* __restrict__ acc,    // [>=B, 16, ws_splits, 512]
+    const int32_t* __restrict__ counts,
+    int B,
+    int ws_splits,
+    int max_splits,
+    int dcp_rank,
+    void* local_base,
+    void* peer_base) {
+  __shared__ volatile float weights[kMaxSplitsCap];
+  __shared__ volatile float totals[kMaxSplitsCap];
+  __shared__ volatile float s_inv_denom;
+  __shared__ volatile float s_lse;
+
+  const int tid = threadIdx.x;  // 0..63 (each handles 8 dims -> 64*8 = 512)
+  const int b = blockIdx.x;
+  const int h = blockIdx.y;     // 0..15
+  const int total_ctas = B * 16;
+
+  auto* local_ctrl = hy4_dcp_p2p::ctrl_of(local_base);
+  auto* peer_ctrl = hy4_dcp_p2p::ctrl_of(peer_base);
+  const uint32_t gen = hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->send_epoch[2]) + 1u;
+  const uint32_t slot = gen & 1u;
+
+  const int length = __ldg(counts + b);
+  const int ns = compute_num_splits(length, max_splits);
+  const int64_t base_slot = static_cast<int64_t>(b * 16 + h) * ws_splits;
+
+  if (tid < 32) {
+    if (ns == 0) {
+      if (tid == 0) {
+        s_inv_denom = 0.0f;
+        s_lse = -INFINITY;
+      }
+    } else {
+      float val = (tid < ns) ? state[2 * (base_slot + tid)] : -INFINITY;
+      float maximum = val;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        maximum = fmaxf(maximum, __shfl_down_sync(0xffffffffu, maximum, off));
+      }
+      maximum = __shfl_sync(0xffffffffu, maximum, 0);
+      if (tid < ns) {
+        weights[tid] = isfinite(maximum) && isfinite(val) ? expf(val - maximum) : 0.0f;
+        totals[tid] = state[2 * (base_slot + tid) + 1];
+      }
+      __syncwarp();
+      if (tid == 0) {
+        float denom = 0.0f;
+        for (int s = 0; s < ns; ++s) {
+          denom = __fadd_rn(denom, __fmul_rn(totals[s], weights[s]));
+        }
+        const bool ok = (denom > 0.0f && isfinite(maximum));
+        s_inv_denom = ok ? (1.0f / denom) : 0.0f;
+        s_lse = ok ? (maximum + logf(denom)) : -INFINITY;
+      }
+    }
+  }
+  __syncthreads();
+
+  const float inv_denom = s_inv_denom;
+  const float lse_val = s_lse;
+  const int owner_rank = h >> 3;
+  const int lh = h & 7;
+  constexpr int kRowHalfs = kKvRank + 8;  // 520 halves = 1040 B (16B aligned)
+  const int64_t row_off = static_cast<int64_t>(b * 8 + lh) * kRowHalfs;
+  half* dst_row = (owner_rank == dcp_rank)
+                      ? (hy4_dcp_p2p::ch2_own(local_base) + row_off)
+                      : (hy4_dcp_p2p::ch2_slot(peer_base, slot) + row_off);
+
+  uint4 out4 = make_uint4(0, 0, 0, 0);
+  if (ns > 0 && inv_denom > 0.0f) {
+    float num[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int d0 = tid * 8;
+    const float* a_base = acc + base_slot * kKvRank + d0;
+    for (int s = 0; s < ns; ++s) {
+      const float w = weights[s];
+      const float4 f0 = *reinterpret_cast<const float4*>(a_base + s * kKvRank);
+      const float4 f1 = *reinterpret_cast<const float4*>(a_base + s * kKvRank + 4);
+      num[0] = __fadd_rn(num[0], __fmul_rn(f0.x, w));
+      num[1] = __fadd_rn(num[1], __fmul_rn(f0.y, w));
+      num[2] = __fadd_rn(num[2], __fmul_rn(f0.z, w));
+      num[3] = __fadd_rn(num[3], __fmul_rn(f0.w, w));
+      num[4] = __fadd_rn(num[4], __fmul_rn(f1.x, w));
+      num[5] = __fadd_rn(num[5], __fmul_rn(f1.y, w));
+      num[6] = __fadd_rn(num[6], __fmul_rn(f1.z, w));
+      num[7] = __fadd_rn(num[7], __fmul_rn(f1.w, w));
+    }
+    half oh[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) oh[k] = __float2half_rn(num[k] * inv_denom);
+    out4 = *reinterpret_cast<const uint4*>(oh);
+  }
+  reinterpret_cast<uint4*>(dst_row)[tid] = out4;
+  if (tid == 0) {
+    *reinterpret_cast<float*>(dst_row + kKvRank) = lse_val;
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    if (atomicAdd(&local_ctrl->cta_done_send[2][slot], 1u) == static_cast<uint32_t>(total_ctas - 1)) {
+      local_ctrl->cta_done_send[2][slot] = 0u;
+      local_ctrl->send_epoch[2] = gen;
+      __threadfence_system();
+      hy4_dcp_p2p::st_rel_sys_u32(&peer_ctrl->ready_epoch[2][slot], gen);
+    }
+  }
+}
+
+void dcp_merge_p2p_push_fp16_sm70(
+    const torch::Tensor& state,
+    const torch::Tensor& acc,
+    const torch::Tensor& counts,
+    int64_t max_splits,
+    int64_t ptr0,
+    int64_t ptr1,
+    int64_t dcp_rank) {
+  const int B = static_cast<int>(counts.size(0));
+  const int ws_splits = static_cast<int>(acc.size(2));
+  TORCH_CHECK(state.is_cuda() && state.scalar_type() == at::kFloat &&
+              acc.is_cuda() && acc.scalar_type() == at::kFloat &&
+              acc.size(1) == 16 && acc.size(3) == kKvRank &&
+              counts.is_cuda() && counts.scalar_type() == at::kInt &&
+              counts.is_contiguous() && B <= hy4_dcp_p2p::kMaxRows &&
+              max_splits >= 1 && max_splits <= kMaxSplitsCap && max_splits <= ws_splits);
+  TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
+  if (B == 0) return;
+  void* local_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr0 : ptr1);
+  void* peer_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr1 : ptr0);
+  const at::cuda::CUDAGuard guard(acc.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned>(B), 16u);
+  dcp_merge_p2p_push_fp16_kernel<<<grid, 64, 0, stream>>>(
+      state.const_data_ptr<float>(),
+      acc.const_data_ptr<float>(),
+      counts.const_data_ptr<int32_t>(),
+      B, ws_splits, static_cast<int>(max_splits), static_cast<int>(dcp_rank),
+      local_base, peer_base);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dcp_merge_p2p_push_fp16_sm70_meta(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    int64_t, int64_t, int64_t, int64_t) {}
+
+// Channel 2 Consumer: wait for peer P2P, combine local_own + peer_recv + attn_sink ->
+// either [H=8, B, 512] (OutHmd=true for fused W8 V-gate) or [B, 8, 512] (OutHmd=false).
+template <bool OutHmd>
+__global__ __launch_bounds__(64, 8) void dcp_p2p_combine_sink_fp16_kernel(
+    const float* __restrict__ sink_f32,
+    const half* __restrict__ sink_f16,
+    half* __restrict__ out_fp16,
+    int B,
+    void* local_base) {
+  const int tid = threadIdx.x;  // 0..63
+  const int b = blockIdx.x;
+  const int h = blockIdx.y;     // 0..7
+  auto* local_ctrl = hy4_dcp_p2p::ctrl_of(local_base);
+  const uint32_t gen = hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->send_epoch[2]);
+  const uint32_t slot = gen & 1u;
+
+  if (tid == 0) {
+    while (hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->ready_epoch[2][slot]) != gen) {
+    }
+  }
+  __syncthreads();
+
+  constexpr int kRowHalfs = kKvRank + 8;
+  const int64_t row_off = static_cast<int64_t>(b * 8 + h) * kRowHalfs;
+  const half* p_own = hy4_dcp_p2p::ch2_own(local_base) + row_off;
+  const half* p_peer = hy4_dcp_p2p::ch2_slot(local_base, slot) + row_off;
+
+  const float sink = (sink_f32 != nullptr) ? __ldg(sink_f32 + h) : __half2float(__ldg(sink_f16 + h));
+  const float l0 = sanitize_lse(__ldcg(reinterpret_cast<const float*>(p_own + kKvRank)));
+  const float l1 = sanitize_lse(__ldcg(reinterpret_cast<const float*>(p_peer + kKvRank)));
+  const float m = fmaxf(sink, fmaxf(l0, l1));
+
+  half* dst = OutHmd
+                  ? (out_fp16 + (static_cast<int64_t>(h) * B + b) * kKvRank)
+                  : (out_fp16 + (static_cast<int64_t>(b) * 8 + h) * kKvRank);
+
+  if (!isfinite(m)) {
+    reinterpret_cast<uint4*>(dst)[tid] = make_uint4(0, 0, 0, 0);
+    return;
+  }
+  float denom = expf(sink - m);
+  if (isfinite(l0)) denom += expf(l0 - m);
+  if (isfinite(l1)) denom += expf(l1 - m);
+  const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+  const float s0 = isfinite(l0) ? (expf(l0 - m) * inv_denom) : 0.0f;
+  const float s1 = isfinite(l1) ? (expf(l1 - m) * inv_denom) : 0.0f;
+
+  const uint4 v0 = ld_cg_u4(reinterpret_cast<const uint4*>(p_own) + tid);
+  const uint4 v1 = ld_cg_u4(reinterpret_cast<const uint4*>(p_peer) + tid);
+  const half* h0 = reinterpret_cast<const half*>(&v0);
+  const half* h1 = reinterpret_cast<const half*>(&v1);
+  half oh[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    oh[k] = __float2half_rn(__half2float(h0[k]) * s0 + __half2float(h1[k]) * s1);
+  }
+  reinterpret_cast<uint4*>(dst)[tid] = *reinterpret_cast<const uint4*>(oh);
+}
+
+void dcp_p2p_combine_v_gate_w8_sm70(
+    const torch::Tensor& sinks,
+    const torch::Tensor& w_uv,
+    const torch::Tensor& gate_sig,
+    torch::Tensor& o_latent_scratch,
+    torch::Tensor& out,
+    int64_t ptr0,
+    int64_t ptr1,
+    int64_t dcp_rank) {
+  const int B = static_cast<int>(out.size(0));
+  TORCH_CHECK(B >= 1 && B <= 24 && out.size(1) == 8 && out.size(2) == kVHead &&
+              out.is_cuda() && out.scalar_type() == at::kHalf && out.is_contiguous());
+  TORCH_CHECK(w_uv.is_cuda() && w_uv.scalar_type() == at::kByte && w_uv.is_contiguous() &&
+              w_uv.dim() == 3 && w_uv.size(0) == 8);
+  TORCH_CHECK(gate_sig.is_cuda() && gate_sig.scalar_type() == at::kHalf && gate_sig.is_contiguous());
+  TORCH_CHECK(o_latent_scratch.is_cuda() && o_latent_scratch.scalar_type() == at::kHalf &&
+              o_latent_scratch.is_contiguous() &&
+              o_latent_scratch.numel() >= static_cast<int64_t>(8) * B * kKvRank);
+  TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
+  void* local_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr0 : ptr1);
+  auto sink_c = sinks.contiguous();
+  const float* s_f32 = (sink_c.dtype() == torch::kFloat) ? sink_c.data_ptr<float>() : nullptr;
+  const half* s_f16 = (sink_c.dtype() == torch::kHalf) ? reinterpret_cast<const half*>(sink_c.data_ptr<at::Half>()) : nullptr;
+  const at::cuda::CUDAGuard guard(out.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  dim3 grid_c(static_cast<unsigned>(B), 8u);
+  dcp_p2p_combine_sink_fp16_kernel<true><<<grid_c, 64, 0, stream>>>(
+      s_f32, s_f16,
+      reinterpret_cast<half*>(o_latent_scratch.mutable_data_ptr<at::Half>()),
+      B, local_base);
+
+  MergeVGateParams p{};
+  p.m = B;
+  p.heads = 8;
+  p.uv8 = w_uv.const_data_ptr<uint8_t>();
+  p.gate_sig = reinterpret_cast<const half*>(gate_sig.const_data_ptr<at::Half>());
+  p.o_latent = reinterpret_cast<half*>(o_latent_scratch.mutable_data_ptr<at::Half>());
+  p.out = reinterpret_cast<half*>(out.mutable_data_ptr<at::Half>());
+  const dim3 vg_grid(kVHead / kNarrowMergeCols, 8u);
+  if (B <= 8) {
+    hy4_attn_v_gate_w8_narrow_kernel<1><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+  } else if (B <= 16) {
+    hy4_attn_v_gate_w8_narrow_kernel<2><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+  } else {
+    hy4_attn_v_gate_w8_narrow_kernel<3><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dcp_p2p_combine_v_gate_w8_sm70_meta(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    torch::Tensor&, torch::Tensor&, int64_t, int64_t, int64_t) {}
+
+void dcp_p2p_combine_sink_fp16_sm70(
+    const torch::Tensor& sinks,
+    torch::Tensor& out,
+    int64_t ptr0,
+    int64_t ptr1,
+    int64_t dcp_rank) {
+  const int B = static_cast<int>(out.size(0));
+  TORCH_CHECK(B <= hy4_dcp_p2p::kMaxRows && out.is_cuda() && out.scalar_type() == at::kHalf &&
+              out.dim() == 3 && out.is_contiguous() && out.size(1) == 8 && out.size(2) == kKvRank);
+  TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
+  if (B == 0) return;
+  void* local_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr0 : ptr1);
+  auto sink_c = sinks.contiguous();
+  const float* s_f32 = (sink_c.dtype() == torch::kFloat) ? sink_c.data_ptr<float>() : nullptr;
+  const half* s_f16 = (sink_c.dtype() == torch::kHalf) ? reinterpret_cast<const half*>(sink_c.data_ptr<at::Half>()) : nullptr;
+  const at::cuda::CUDAGuard guard(out.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid_c(static_cast<unsigned>(B), 8u);
+  dcp_p2p_combine_sink_fp16_kernel<false><<<grid_c, 64, 0, stream>>>(
+      s_f32, s_f16,
+      reinterpret_cast<half*>(out.mutable_data_ptr<at::Half>()),
+      B, local_base);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dcp_p2p_combine_sink_fp16_sm70_meta(
+    const torch::Tensor&, torch::Tensor&, int64_t, int64_t, int64_t) {}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(hy4_f7_attn, m) {
@@ -3995,6 +4435,11 @@ TORCH_LIBRARY_FRAGMENT(hy4_f7_attn, m) {
   m.def("dcp_a2a_combine_sink_sm70(Tensor recv_buf, Tensor attn_sink) -> Tensor");
   m.def("dcp_a2a_pack_fp16_sm70(Tensor latent, Tensor lse, Tensor(a!) send_buf) -> ()");
   m.def("dcp_a2a_combine_sink_fp16_sm70(Tensor recv_buf, Tensor attn_sink) -> Tensor");
+  m.def("dcp_p2p_zero_sm70(int local_ptr) -> ()", &dcp_p2p_zero_sm70);
+  m.def("dcp_p2p_allgather_q_sm70(Tensor q, Tensor(a!) out, int ptr0, int ptr1, int dcp_rank) -> ()");
+  m.def("dcp_merge_p2p_push_fp16_sm70(Tensor state, Tensor acc, Tensor counts, int max_splits, int ptr0, int ptr1, int dcp_rank) -> ()");
+  m.def("dcp_p2p_combine_v_gate_w8_sm70(Tensor sinks, Tensor w_uv, Tensor gate_sig, Tensor(a!) o_latent_scratch, Tensor(b!) out, int ptr0, int ptr1, int dcp_rank) -> ()");
+  m.def("dcp_p2p_combine_sink_fp16_sm70(Tensor sinks, Tensor(a!) out, int ptr0, int ptr1, int dcp_rank) -> ()");
   m.def("paged_prefill_h16_dcp_sm70(Tensor q, Tensor cache, Tensor block_table, Tensor logical, Tensor(a!) out, Tensor(b!) lse, float scale, int dcp_world=2, int dcp_rank=0, int mode=8) -> ()");
   m.def(
       "attn_splitk_sm70("
@@ -4020,6 +4465,10 @@ TORCH_LIBRARY_IMPL(hy4_f7_attn, CUDA, m) {
   m.impl("dcp_a2a_combine_sink_sm70", &dcp_a2a_combine_sink_sm70);
   m.impl("dcp_a2a_pack_fp16_sm70", &dcp_a2a_pack_fp16_sm70);
   m.impl("dcp_a2a_combine_sink_fp16_sm70", &dcp_a2a_combine_sink_fp16_sm70);
+  m.impl("dcp_p2p_allgather_q_sm70", &dcp_p2p_allgather_q_sm70);
+  m.impl("dcp_merge_p2p_push_fp16_sm70", &dcp_merge_p2p_push_fp16_sm70);
+  m.impl("dcp_p2p_combine_v_gate_w8_sm70", &dcp_p2p_combine_v_gate_w8_sm70);
+  m.impl("dcp_p2p_combine_sink_fp16_sm70", &dcp_p2p_combine_sink_fp16_sm70);
   m.impl("paged_prefill_h16_dcp_sm70", &paged_prefill_h16_dcp_sm70);
   m.impl("attn_splitk_sm70", &attn_splitk_sm70);
   m.impl("attn_merge_v_gate_sm70", &attn_merge_v_gate_sm70);
@@ -4038,6 +4487,10 @@ TORCH_LIBRARY_IMPL(hy4_f7_attn, Meta, m) {
   m.impl("dcp_a2a_combine_sink_sm70", &dcp_a2a_combine_sink_sm70_meta);
   m.impl("dcp_a2a_pack_fp16_sm70", &dcp_a2a_pack_fp16_sm70_meta);
   m.impl("dcp_a2a_combine_sink_fp16_sm70", &dcp_a2a_combine_sink_fp16_sm70_meta);
+  m.impl("dcp_p2p_allgather_q_sm70", &dcp_p2p_allgather_q_sm70_meta);
+  m.impl("dcp_merge_p2p_push_fp16_sm70", &dcp_merge_p2p_push_fp16_sm70_meta);
+  m.impl("dcp_p2p_combine_v_gate_w8_sm70", &dcp_p2p_combine_v_gate_w8_sm70_meta);
+  m.impl("dcp_p2p_combine_sink_fp16_sm70", &dcp_p2p_combine_sink_fp16_sm70_meta);
   m.impl("paged_prefill_h16_dcp_sm70", &paged_prefill_h16_dcp_sm70_meta);
   m.impl("attn_splitk_sm70", &attn_splitk_sm70_meta);
   m.impl("attn_merge_v_gate_sm70", &attn_merge_v_gate_sm70_meta);

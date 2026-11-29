@@ -111,9 +111,12 @@ class DFlyAttention(HYV4FlashMLA):
                 torch.cat((kv_c, k_pe), dim=-1, out=scratch.flatten(0, 1))
         dcp_group = getattr(self, "dcp_group", None)
         if q.is_cuda and dcp_group is not None:
-            q_full = dcp_group.all_gather(q.contiguous(), dim=1)
-            lse = q_full.new_empty(q_full.shape[:2], dtype=torch.float32)
-            if getattr(self, "dcp_rank", 0) == 0:
+            from .dcp_p2p import dcp_allgather_q, get_dcp_p2p_ptrs
+            from .f7_attn import get_f7_attn_scratch
+
+            q_full = dcp_allgather_q(q, dcp_group)
+            dcp_rank = getattr(self, "dcp_rank", 0)
+            if dcp_rank == 0:
                 counts = (
                     history.counts[:, None] + workspace.offsets[:QUERY_WIDTH] + 1
                 ).flatten()
@@ -132,6 +135,81 @@ class DFlyAttention(HYV4FlashMLA):
                     .reshape(q_full.shape[0], -1)
                 )
                 draft_arg = None
+            p2p_ptrs = get_dcp_p2p_ptrs(dcp_group)
+            if (
+                p2p_ptrs is not None
+                and self._dcp_fused_merge
+                and self._dcp_splitk_cuda
+                and history.cache.dtype == torch.uint8
+                and history.cache.shape[-1] == 656
+                and 1 <= q_full.shape[0] <= 24
+                and q_full.shape[1] == 16
+                and hasattr(torch.ops.hy4_f7_attn, "dcp_merge_p2p_push_fp16_sm70")
+            ):
+                splits = workspace.accum.shape[-2]
+                query_width = int(draft_arg.shape[1]) if draft_arg is not None else 0
+                slots_c = slots_arg if slots_arg.stride(-1) == 1 else slots_arg.contiguous()
+                counts_c = counts if counts.is_contiguous() else counts.contiguous()
+                torch.ops.hy4_f7_attn.attn_splitk_sm70(
+                    q_full,
+                    history.cache,
+                    draft_arg,
+                    slots_c,
+                    counts_c,
+                    workspace.state,
+                    workspace.accum,
+                    float(self.scaling),
+                    splits,
+                    query_width,
+                    False,
+                    True,
+                    False,
+                )
+                torch.ops.hy4_f7_attn.dcp_merge_p2p_push_fp16_sm70(
+                    workspace.state,
+                    workspace.accum,
+                    counts_c,
+                    splits,
+                    p2p_ptrs[0],
+                    p2p_ptrs[1],
+                    dcp_rank,
+                )
+                if (
+                    w_uv.is_cuda
+                    and w_uv.dtype == torch.uint8
+                    and w_uv.is_contiguous()
+                    and self._attn3_w8_merge
+                ):
+                    gate_tok = (
+                        gate_sig
+                        if gate_sig is not None
+                        else torch.sigmoid(self.linear_gate(hidden)[0])
+                    )
+                    if not gate_tok.is_contiguous():
+                        gate_tok = gate_tok.contiguous()
+                    o_lat = get_f7_attn_scratch(q_full.device)["o_latent"]
+                    gated = q_full.new_empty((q_full.shape[0], 8, self.v_head_dim))
+                    torch.ops.hy4_f7_attn.dcp_p2p_combine_v_gate_w8_sm70(
+                        self.learnable_sink_param,
+                        w_uv,
+                        gate_tok,
+                        o_lat,
+                        gated,
+                        p2p_ptrs[0],
+                        p2p_ptrs[1],
+                        dcp_rank,
+                    )
+                    return self._output_projection(gated.flatten(1))
+                latent = q_full.new_empty((q_full.shape[0], 8, self.kv_lora_rank))
+                torch.ops.hy4_f7_attn.dcp_p2p_combine_sink_fp16_sm70(
+                    self.learnable_sink_param,
+                    latent,
+                    p2p_ptrs[0],
+                    p2p_ptrs[1],
+                    dcp_rank,
+                )
+                return self._project_output(latent, w_uv, hidden, gate_sig=gate_sig)
+            lse = q_full.new_empty(q_full.shape[:2], dtype=torch.float32)
             latent = paged_attention_splitk(
                 q_full,
                 history.cache,

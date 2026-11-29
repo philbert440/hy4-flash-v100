@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #include <torch/all.h>
 #include <torch/library.h>
+#include "hy4_dcp_p2p_sm70.cuh"
 
 #include <cstdint>
 
@@ -533,6 +534,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void idx_tc_prefill_scores_kernel(
   extern __shared__ __align__(16) unsigned char smem_raw[];
   half* qs = reinterpret_cast<half*>(smem_raw);  // [kPfQ][kHeads][kQPitch] = 69,632 B
   __shared__ float ws[kPfQ][kHeads];
+  __shared__ float s_out[2][8][32];              // 2,048 B warp-private coalesced logits staging
   __shared__ int uppers[kPfQ];
 
   const int tid = threadIdx.x;
@@ -682,18 +684,25 @@ __global__ __launch_bounds__(kPfThreads, 1) void idx_tc_prefill_scores_kernel(
         part1[c] = s1;
       }
       if ((lane & 17) == 0) {
-        const int upper0 = uppers[r0];
-        const int upper1 = uppers[r1];
-        float* out0 = p.logits + (row0 + r0) * p.stride_logits;
-        float* out1 = p.logits + (row0 + r1) * p.stride_logits;
+        const int base_q = quad * 8;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
           const int i = (c & 1) | ((c & 2) << 1);
-          const int gg = tile + acc_col(i, lane);
-          if (gg < p.groups) {
-            if (p.fill || gg < upper0) out0[gg] = gg < upper0 ? part0[c] : -INFINITY;
-            if (p.fill || gg < upper1) out1[gg] = gg < upper1 ? part1[c] : -INFINITY;
-          }
+          const int lg = base_q + acc_col(i, lane);
+          s_out[0][warp][lg] = part0[c];
+          s_out[1][warp][lg] = part1[c];
+        }
+      }
+      __syncwarp();
+      {
+        const int gg = start + warp * 32 + lane;
+        if (gg < p.groups) {
+          const int upper0 = uppers[r0];
+          const int upper1 = uppers[r1];
+          if (p.fill || gg < upper0)
+            p.logits[(row0 + r0) * p.stride_logits + gg] = gg < upper0 ? s_out[0][warp][lane] : -INFINITY;
+          if (p.fill || gg < upper1)
+            p.logits[(row0 + r1) * p.stride_logits + gg] = gg < upper1 ? s_out[1][warp][lane] : -INFINITY;
         }
       }
     }
@@ -729,15 +738,19 @@ __global__ __launch_bounds__(kPfThreads, 1) void idx_tc_prefill_scores_kernel(
         part[c] = s;
       }
       if ((lane & 17) == 0) {
-        const int upper = uppers[r];
-        float* out = p.logits + (row0 + r) * p.stride_logits;
+        const int base_q = quad * 8;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
           const int i = (c & 1) | ((c & 2) << 1);
-          const int gg = tile + acc_col(i, lane);
-          if (gg < p.groups && (p.fill || gg < upper)) {
-            out[gg] = gg < upper ? part[c] : -INFINITY;
-          }
+          s_out[0][warp][base_q + acc_col(i, lane)] = part[c];
+        }
+      }
+      __syncwarp();
+      {
+        const int gg = start + warp * 32 + lane;
+        const int upper = uppers[r];
+        if (gg < p.groups && (p.fill || gg < upper)) {
+          p.logits[(row0 + r) * p.stride_logits + gg] = gg < upper ? s_out[0][warp][lane] : -INFINITY;
         }
       }
     }
@@ -1564,23 +1577,38 @@ void idx_tc_dcp_select_pack(const at::Tensor& logits, const at::Tensor& lengths,
   const int cols = static_cast<int>(logits.size(1));
   const c10::cuda::CUDAGuard guard(logits.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (rows <= 16 && cols >= 16384 && cols <= 16 * kStage1Cap) {
+  if (rows <= 32 && cols >= 16384 && cols <= 16 * kStage1Cap) {
     const int num_splits = std::min(16, std::max(4, (cols + 4095) / 4096));
     const int M = num_splits * kDcpTopK;
-    auto tmp_keys = at::empty({rows, M}, logits.options().dtype(at::kUInt32));
-    auto tmp_idxs = at::empty({rows, M}, logits.options().dtype(at::kInt));
+    struct DcpSplitScratch {
+      uint32_t* keys = nullptr;
+      int32_t* idxs = nullptr;
+      int64_t cap = 0;
+    };
+    static DcpSplitScratch scratch_by_dev[16];
+    const int dev = logits.device().index();
+    DcpSplitScratch& sc = scratch_by_dev[dev & 15];
+    const int64_t need = rows * M;
+    if (sc.cap < need) {
+      if (sc.keys) C10_CUDA_CHECK(cudaFree(sc.keys));
+      if (sc.idxs) C10_CUDA_CHECK(cudaFree(sc.idxs));
+      const int64_t alloc_n = std::max<int64_t>(need, 32LL * 16 * kDcpTopK);
+      C10_CUDA_CHECK(cudaMalloc(&sc.keys, static_cast<size_t>(alloc_n) * sizeof(uint32_t)));
+      C10_CUDA_CHECK(cudaMalloc(&sc.idxs, static_cast<size_t>(alloc_n) * sizeof(int32_t)));
+      sc.cap = alloc_n;
+    }
     const dim3 grid1(static_cast<unsigned>(rows), static_cast<unsigned>(num_splits));
     idx_tc_dcp_split_stage1_kernel<<<grid1, 512, 0, stream>>>(
         logits.const_data_ptr<float>(),
         logits.stride(0),
         cols,
         len_c.const_data_ptr<int>(),
-        tmp_keys.mutable_data_ptr<uint32_t>(),
-        tmp_idxs.mutable_data_ptr<int32_t>(),
+        sc.keys,
+        sc.idxs,
         num_splits);
     idx_tc_dcp_split_stage2_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-        tmp_keys.const_data_ptr<uint32_t>(),
-        tmp_idxs.const_data_ptr<int32_t>(),
+        sc.keys,
+        sc.idxs,
         M,
         packed.mutable_data_ptr<float>(),
         static_cast<int>(world),
@@ -1612,6 +1640,143 @@ void idx_tc_dcp_merge_sort_w2(const at::Tensor& gathered, at::Tensor& out) {
       out.mutable_data_ptr<int32_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+
+__global__ __launch_bounds__(512, 2) void idx_tc_dcp_p2p_merge_sort_w2_kernel(
+    const float* __restrict__ packed,
+    int32_t* __restrict__ out,
+    void* local_base,
+    void* peer_base) {
+  __shared__ uint64_t s_keys[1024];
+  __shared__ int32_t s_gids[512];
+
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x;
+  auto* local_ctrl = hy4_dcp_p2p::ctrl_of(local_base);
+  auto* peer_ctrl = hy4_dcp_p2p::ctrl_of(peer_base);
+  const uint32_t gen = hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->send_epoch[1]) + 1u;
+  const uint32_t slot = gen & 1u;
+
+  const float* src = packed + static_cast<int64_t>(row) * (512 * 2);
+  float* peer_dst = hy4_dcp_p2p::ch1_slot(peer_base, slot) + static_cast<int64_t>(row) * (512 * 2);
+  const float* local_recv = hy4_dcp_p2p::ch1_slot(local_base, slot) + static_cast<int64_t>(row) * (512 * 2);
+
+  // Push 512 x 2 floats (4,096 B) via 256 uint4 stores over NVLink P2P.
+  if (tid < 256) {
+    reinterpret_cast<uint4*>(peer_dst)[tid] = __ldg(reinterpret_cast<const uint4*>(src) + tid);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    if (atomicAdd(&local_ctrl->cta_done_send[1][slot], 1u) == gridDim.x - 1u) {
+      local_ctrl->cta_done_send[1][slot] = 0u;
+      __threadfence_system();
+      hy4_dcp_p2p::st_rel_sys_u32(&peer_ctrl->ready_epoch[1][slot], gen);
+    }
+    while (hy4_dcp_p2p::ld_acq_sys_u32(&local_ctrl->ready_epoch[1][slot]) != gen) {
+    }
+  }
+  __syncthreads();
+
+  // Local 512 candidates + peer 512 candidates (L2-coherent __ldcg for P2P-written memory!).
+  s_keys[tid] = dcp_stable_key(__ldg(src + tid * 2), __ldg(src + tid * 2 + 1));
+  s_keys[tid + 512] = dcp_stable_key(__ldcg(local_recv + tid * 2), __ldcg(local_recv + tid * 2 + 1));
+  __syncthreads();
+
+  for (int size = 2; size <= 1024; size <<= 1) {
+    for (int stride = size >> 1; stride >= 1; stride >>= 1) {
+      const int pos = 2 * tid - (tid & (stride - 1));
+      const int partner = pos + stride;
+      const bool want_desc = ((pos & size) == 0);
+      const uint64_t a = s_keys[pos];
+      const uint64_t b = s_keys[partner];
+      if (want_desc ? (a < b) : (a > b)) {
+        s_keys[pos] = b;
+        s_keys[partner] = a;
+      }
+      if (stride >= 64) {
+        __syncthreads();
+      } else {
+        __syncwarp();
+      }
+    }
+    if (size >= 64 && size < 1024) __syncthreads();
+  }
+  __syncthreads();
+
+  constexpr uint64_t kValidBit = 1ULL << 62;
+  constexpr uint64_t kIdMask = (1ULL << 30) - 1ULL;
+  if (tid < 511) {
+    const uint64_t k = s_keys[tid];
+    s_gids[tid] = (k >= kValidBit) ? static_cast<int32_t>(kIdMask - (k & kIdMask)) : -1;
+  } else {
+    s_gids[511] = INT32_MAX;
+  }
+  __syncthreads();
+
+  for (int size = 2; size <= 512; size <<= 1) {
+    for (int stride = size >> 1; stride >= 1; stride >>= 1) {
+      if (tid < 256) {
+        const int pos = 2 * tid - (tid & (stride - 1));
+        const int partner = pos + stride;
+        const bool want_asc = ((pos & size) == 0);
+        const int32_t a = s_gids[pos];
+        const int32_t b = s_gids[partner];
+        if (want_asc ? (a > b) : (a < b)) {
+          s_gids[pos] = b;
+          s_gids[partner] = a;
+        }
+      }
+      if (stride >= 64) {
+        __syncthreads();
+      } else {
+        __syncwarp();
+      }
+    }
+    if (size >= 64 && size < 512) __syncthreads();
+  }
+  __syncthreads();
+
+  if (tid < 511) {
+    out[static_cast<int64_t>(row) * 511 + tid] = s_gids[tid];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    if (atomicAdd(&local_ctrl->cta_done_end[1][slot], 1u) == gridDim.x - 1u) {
+      local_ctrl->cta_done_end[1][slot] = 0u;
+      local_ctrl->send_epoch[1] = gen;
+    }
+  }
+}
+
+void idx_tc_dcp_p2p_merge_sort_w2(
+    const at::Tensor& packed,
+    at::Tensor& out,
+    int64_t ptr0,
+    int64_t ptr1,
+    int64_t dcp_rank) {
+  const int64_t rows = packed.size(0);
+  TORCH_CHECK(packed.is_cuda() && packed.scalar_type() == at::kFloat && packed.dim() == 3 &&
+              packed.is_contiguous() && packed.size(1) == 512 && packed.size(2) == 2 &&
+              rows <= hy4_dcp_p2p::kMaxRows);
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kInt && out.dim() == 2 &&
+              out.is_contiguous() && out.size(0) == rows && out.size(1) == 511);
+  TORCH_CHECK(dcp_rank == 0 || dcp_rank == 1);
+  if (rows == 0) return;
+  void* local_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr0 : ptr1);
+  void* peer_base = reinterpret_cast<void*>(dcp_rank == 0 ? ptr1 : ptr0);
+  const c10::cuda::CUDAGuard guard(packed.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  idx_tc_dcp_p2p_merge_sort_w2_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+      packed.const_data_ptr<float>(),
+      out.mutable_data_ptr<int32_t>(),
+      local_base,
+      peer_base);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void idx_tc_dcp_p2p_merge_sort_w2_meta(
+    const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t) {}
 
 void idx_tc_prefill_scores_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                 const at::Tensor&, at::Tensor&, const at::Tensor&, int64_t,
@@ -1647,6 +1812,8 @@ TORCH_LIBRARY(hy4_idx_tc, m) {
       "int world, int rank) -> ()");
   m.def(
       "dcp_merge_sort_w2(Tensor gathered, Tensor(a!) out) -> ()");
+  m.def(
+      "dcp_p2p_merge_sort_w2(Tensor packed, Tensor(a!) out, int ptr0, int ptr1, int dcp_rank) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(hy4_idx_tc, CUDA, m) {
@@ -1656,6 +1823,7 @@ TORCH_LIBRARY_IMPL(hy4_idx_tc, CUDA, m) {
   m.impl("expand_groups", &idx_tc_expand_groups);
   m.impl("dcp_select_pack", &idx_tc_dcp_select_pack);
   m.impl("dcp_merge_sort_w2", &idx_tc_dcp_merge_sort_w2);
+  m.impl("dcp_p2p_merge_sort_w2", &idx_tc_dcp_p2p_merge_sort_w2);
 }
 
 TORCH_LIBRARY_IMPL(hy4_idx_tc, Meta, m) {
@@ -1665,4 +1833,5 @@ TORCH_LIBRARY_IMPL(hy4_idx_tc, Meta, m) {
   m.impl("expand_groups", &idx_tc_expand_groups_meta);
   m.impl("dcp_select_pack", &idx_tc_dcp_select_pack_meta);
   m.impl("dcp_merge_sort_w2", &idx_tc_dcp_merge_sort_w2_meta);
+  m.impl("dcp_p2p_merge_sort_w2", &idx_tc_dcp_p2p_merge_sort_w2_meta);
 }

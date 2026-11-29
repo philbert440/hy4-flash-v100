@@ -765,7 +765,7 @@ at::Tensor head_top1_pair_group(
               x.scalar_type() == at::kHalf && w.scalar_type() == at::kByte &&
               x.is_contiguous() && w.is_contiguous() &&
               x.storage_offset() % 8 == 0 && w.storage_offset() % 16 == 0 &&
-              m >= 1 && m <= 24 && n > 0 && valid_n > 0 && valid_n <= n &&
+              m >= 1 && m <= 64 && n > 0 && valid_n > 0 && valid_n <= n &&
               k > 0 && k % 16 == 0 && w.numel() == matrix_bytes(n, k, GroupSize),
               "Unsupported Hy4 W8 head top1 pair");
   const c10::cuda::CUDAGuard guard(x.device());
@@ -825,32 +825,33 @@ at::Tensor head_top1_pair_group(
     const int tiles = (static_cast<int>(valid_n) + 31) / 32;
     auto tile_vals = at::empty({m, tiles}, x.options().dtype(at::kFloat));
     auto tile_cols = at::empty({m, tiles}, x.options().dtype(at::kInt));
-    if (m <= 8) {
-      w8_head_tile_max<GroupSize, 1><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
-          reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
-          w.const_data_ptr<uint8_t>(),
-          tile_vals.mutable_data_ptr<float>(),
-          tile_cols.mutable_data_ptr<int32_t>(),
-          m, static_cast<int>(n), static_cast<int>(valid_n), k);
-    } else if (m <= 16) {
-      w8_head_tile_max<GroupSize, 2><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
-          reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
-          w.const_data_ptr<uint8_t>(),
-          tile_vals.mutable_data_ptr<float>(),
-          tile_cols.mutable_data_ptr<int32_t>(),
-          m, static_cast<int>(n), static_cast<int>(valid_n), k);
-    } else {
-      w8_head_tile_max<GroupSize, 3><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
-          reinterpret_cast<const half*>(x.const_data_ptr<at::Half>()),
-          w.const_data_ptr<uint8_t>(),
-          tile_vals.mutable_data_ptr<float>(),
-          tile_cols.mutable_data_ptr<int32_t>(),
-          m, static_cast<int>(n), static_cast<int>(valid_n), k);
+    const half* xptr = reinterpret_cast<const half*>(x.const_data_ptr<at::Half>());
+    float* tv_ptr = tile_vals.mutable_data_ptr<float>();
+    int32_t* tc_ptr = tile_cols.mutable_data_ptr<int32_t>();
+    for (int r0 = 0; r0 < m; r0 += 24) {
+      const int rm = std::min(24, m - r0);
+      if (rm <= 8) {
+        w8_head_tile_max<GroupSize, 1><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+            xptr + static_cast<int64_t>(r0) * k, w.const_data_ptr<uint8_t>(),
+            tv_ptr + static_cast<int64_t>(r0) * tiles,
+            tc_ptr + static_cast<int64_t>(r0) * tiles,
+            rm, static_cast<int>(n), static_cast<int>(valid_n), k);
+      } else if (rm <= 16) {
+        w8_head_tile_max<GroupSize, 2><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+            xptr + static_cast<int64_t>(r0) * k, w.const_data_ptr<uint8_t>(),
+            tv_ptr + static_cast<int64_t>(r0) * tiles,
+            tc_ptr + static_cast<int64_t>(r0) * tiles,
+            rm, static_cast<int>(n), static_cast<int>(valid_n), k);
+      } else {
+        w8_head_tile_max<GroupSize, 3><<<dim3(tiles, 1, 1), 128, 0, stream>>>(
+            xptr + static_cast<int64_t>(r0) * k, w.const_data_ptr<uint8_t>(),
+            tv_ptr + static_cast<int64_t>(r0) * tiles,
+            tc_ptr + static_cast<int64_t>(r0) * tiles,
+            rm, static_cast<int>(n), static_cast<int>(valid_n), k);
+      }
     }
     w8_head_reduce_top1<<<m, 256, 0, stream>>>(
-        tile_vals.const_data_ptr<float>(),
-        tile_cols.const_data_ptr<int32_t>(),
-        out_pair.mutable_data_ptr<float>(),
+        tv_ptr, tc_ptr, out_pair.mutable_data_ptr<float>(),
         tiles, static_cast<int>(vocab_start));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -942,7 +943,7 @@ at::Tensor projection_group(
               x.scalar_type() == at::kHalf && w.scalar_type() == at::kByte &&
               x.is_contiguous() && w.is_contiguous() &&
               x.storage_offset() % 8 == 0 && w.storage_offset() % 16 == 0 &&
-              m >= 1 && m <= 24 && n > 0 && k > 0 && k % 16 == 0 &&
+              m >= 1 && m <= (b == 1 ? 64 : 24) && n > 0 && k > 0 && k % 16 == 0 &&
               w.numel() == b * matrix_bytes(n, k, GroupSize),
               "Unsupported Hy4 W8 projection");
   const c10::cuda::CUDAGuard guard(x.device());
@@ -965,34 +966,39 @@ at::Tensor projection_group(
       splits = k >= 512 ? 4 : 1;
     }
   }
-  auto launch_proj = [&]<int RB>() {
+  auto launch_proj = [&]<int RB>(const half* in_p, Output* out_p, int rm) {
     if (splits > 1) {
       if (fused_finish) {
         const int need_tiles = b * tiles;
-        const int64_t need_floats = static_cast<int64_t>(need_tiles) * splits * m * 32;
+        const int64_t need_floats = static_cast<int64_t>(need_tiles) * splits * rm * 32;
         bool ready = false;
         FusedScratch& scratch = get_fused_scratch(
             x.device().index(), need_tiles, need_floats, stream, ready);
         if (ready) {
           w8_project<true, GroupSize, Output, true, RB><<<dim3(tiles, splits, b), 128, 0, stream>>>(
-              in, packed, result, scratch.partial, scratch.counters, m, n, k);
+              in_p, packed, out_p, scratch.partial, scratch.counters, rm, n, k);
           return;
         }
       }
-      const int count = b * m * n;
+      const int count = b * rm * n;
       auto scratch = at::empty({splits, count}, x.options().dtype(at::kFloat));
       auto* partial = scratch.mutable_data_ptr<float>();
       w8_project<true, GroupSize, Output, false, RB><<<dim3(tiles, splits, b), 128, 0, stream>>>(
-          in, packed, result, partial, nullptr, m, n, k);
-      finish<Output><<<(count + 127) / 128, 128, 0, stream>>>(partial, result, count, splits);
+          in_p, packed, out_p, partial, nullptr, rm, n, k);
+      finish<Output><<<(count + 127) / 128, 128, 0, stream>>>(partial, out_p, count, splits);
     } else {
       w8_project<false, GroupSize, Output, false, RB><<<dim3(tiles, 1, b), 128, 0, stream>>>(
-          in, packed, result, nullptr, nullptr, m, n, k);
+          in_p, packed, out_p, nullptr, nullptr, rm, n, k);
     }
   };
-  if (m <= 8) launch_proj.template operator()<1>();
-  else if (m <= 16) launch_proj.template operator()<2>();
-  else launch_proj.template operator()<3>();
+  for (int r0 = 0; r0 < m; r0 += 24) {
+    const int rm = std::min(24, m - r0);
+    const half* in_r = in + static_cast<int64_t>(r0) * k;
+    Output* out_r = result + static_cast<int64_t>(r0) * n;
+    if (rm <= 8) launch_proj.template operator()<1>(in_r, out_r, rm);
+    else if (rm <= 16) launch_proj.template operator()<2>(in_r, out_r, rm);
+    else launch_proj.template operator()<3>(in_r, out_r, rm);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1420,7 +1426,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry(
   const int m = static_cast<int>(x.size(0));
   const int k = static_cast<int>(x.size(1));
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kHalf && x.is_contiguous() &&
-              x.dim() == 2 && m >= 1 && m <= 24 && k == 3072 &&
+              x.dim() == 2 && m >= 1 && m <= 64 && k == 3072 &&
               router_w.scalar_type() == at::kHalf && router_w.is_contiguous() &&
               router_w.sizes() == at::IntArrayRef({512, 3072}) &&
               bias.scalar_type() == at::kFloat && bias.is_contiguous() &&
@@ -1464,21 +1470,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hy4_moe_entry(
         topk_ids.mutable_data_ptr<int32_t>(),
         m, static_cast<int>(latent_n), splits, renorm, static_cast<float>(scale));
   } else {
-    auto router_partial = at::empty({splits, m, 512}, x.options().dtype(at::kFloat));
-    auto* rp = router_partial.mutable_data_ptr<float>();
-    if (m <= 8) {
-      hy4_moe_entry_gemm_tc_kernel<1><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, m, static_cast<int>(latent_n), k);
-    } else if (m <= 16) {
-      hy4_moe_entry_gemm_tc_kernel<2><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, m, static_cast<int>(latent_n), k);
-    } else {
-      hy4_moe_entry_gemm_tc_kernel<3><<<grid1, 128, 0, stream>>>(xptr, lwptr, rwptr, lp, rp, m, static_cast<int>(latent_n), k);
+    for (int r0 = 0; r0 < m; r0 += 24) {
+      const int rm = std::min(24, m - r0);
+      auto router_partial = at::empty({splits, rm, 512}, x.options().dtype(at::kFloat));
+      auto* rp = router_partial.mutable_data_ptr<float>();
+      const half* xr = xptr + static_cast<int64_t>(r0) * k;
+      const int rm_finish = (rm * static_cast<int>(latent_n) + 511) / 512;
+      if (rm <= 8) {
+        hy4_moe_entry_gemm_tc_kernel<1><<<grid1, 128, 0, stream>>>(xr, lwptr, rwptr, lp, rp, rm, static_cast<int>(latent_n), k);
+      } else if (rm <= 16) {
+        hy4_moe_entry_gemm_tc_kernel<2><<<grid1, 128, 0, stream>>>(xr, lwptr, rwptr, lp, rp, rm, static_cast<int>(latent_n), k);
+      } else {
+        hy4_moe_entry_gemm_tc_kernel<3><<<grid1, 128, 0, stream>>>(xr, lwptr, rwptr, lp, rp, rm, static_cast<int>(latent_n), k);
+      }
+      hy4_moe_entry_epilogue_kernel<splits><<<rm + rm_finish, 512, 0, stream>>>(
+          lp, rp, bias.const_data_ptr<float>(),
+          reinterpret_cast<half*>(latent_out.mutable_data_ptr<at::Half>()) + static_cast<int64_t>(r0) * latent_n,
+          topk_weights.mutable_data_ptr<float>() + static_cast<int64_t>(r0) * 16,
+          topk_ids.mutable_data_ptr<int32_t>() + static_cast<int64_t>(r0) * 16,
+          rm, static_cast<int>(latent_n), splits, renorm, static_cast<float>(scale));
     }
-    hy4_moe_entry_epilogue_kernel<splits><<<m + finish_blocks, 512, 0, stream>>>(
-        lp, rp, bias.const_data_ptr<float>(),
-        reinterpret_cast<half*>(latent_out.mutable_data_ptr<at::Half>()),
-        topk_weights.mutable_data_ptr<float>(),
-        topk_ids.mutable_data_ptr<int32_t>(),
-        m, static_cast<int>(latent_n), splits, renorm, static_cast<float>(scale));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {latent_out, topk_weights, topk_ids};

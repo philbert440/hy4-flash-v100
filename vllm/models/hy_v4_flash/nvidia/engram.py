@@ -390,6 +390,30 @@ def flash_engram_gather(
         gpu_w[:n].copy_(pin_w[:n], non_blocking=True)
         gpu_s[:n].copy_(pin_s[:n], non_blocking=True)
         gpu_o[:n].copy_(pin_o[:n], non_blocking=True)
+        try:
+            from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                load_hy4_sm70_operator,
+            )
+
+            load_hy4_sm70_operator("engram_dequant_norm_sm70")
+            if (
+                output.dtype == torch.float16
+                and dim <= 256
+                and local_heads <= 32
+                and hasattr(torch.ops.hy4_sm70, "engram_dequant_norm_sm70")
+            ):
+                torch.ops.hy4_sm70.engram_dequant_norm_sm70(
+                    gpu_w[:n],
+                    gpu_s[:n],
+                    gpu_o[:n],
+                    output,
+                    [w.contiguous() for w in norm_weights],
+                    local_heads,
+                    dim,
+                )
+                return
+        except Exception:
+            pass
         _flash_engram_dequant_norm_kernel[(num_tokens, local_heads)](
             gpu_w[:n],
             gpu_s[:n],
@@ -404,6 +428,32 @@ def flash_engram_gather(
             enable_fp_fusion=False,
         )
         return
+    try:
+        from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+            load_hy4_sm70_operator,
+        )
+
+        load_hy4_sm70_operator("engram_gather_sm70")
+        if (
+            output.dtype == torch.float16
+            and table.dim <= 256
+            and local_heads <= 32
+            and hasattr(torch.ops.hy4_sm70, "engram_gather_sm70")
+        ):
+            torch.ops.hy4_sm70.engram_gather_sm70(
+                int(table._uva_ptr),
+                hashes,
+                output,
+                [w.contiguous() for w in norm_weights],
+                int(table.vocab_start),
+                int(table.local_rows),
+                int(table.head_start),
+                int(local_heads),
+                int(table.dim),
+            )
+            return
+    except Exception:
+        pass
     _flash_engram_gather_kernel[(num_tokens, local_heads)](
         table._uva_ptr,
         hashes,
@@ -452,6 +502,32 @@ def flash_engram_apply(
     # Keep the Triton tuples of pointers inside the opaque op for Inductor.
     num_tokens, hc_mult, dim = hidden.shape
     hash_cols = hashes.shape[1]
+    if (
+        hidden.is_cuda
+        and hidden.dtype == torch.float16
+        and value.dtype == torch.float16
+        and gamma.dtype == torch.float16
+        and 1 <= hc_mult <= 8
+    ):
+        try:
+            from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                load_hy4_sm70_operator,
+            )
+
+            load_hy4_sm70_operator("engram_apply_sm70")
+            if hasattr(torch.ops.hy4_sm70, "engram_apply_sm70"):
+                return torch.ops.hy4_sm70.engram_apply_sm70(
+                    hidden,
+                    hashes,
+                    keys,
+                    value,
+                    [w.contiguous() for w in key_weights],
+                    [w.contiguous() for w in query_weights],
+                    gamma.contiguous(),
+                    [sc.contiguous() for sc in scales],
+                )
+        except Exception:
+            pass
     output = hidden.new_empty(hidden.shape)
     grid = (num_tokens, hc_mult)
     block_d = triton.next_power_of_2(dim)
