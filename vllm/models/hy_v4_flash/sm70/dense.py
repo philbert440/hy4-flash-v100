@@ -158,7 +158,7 @@ class W8StorageHead(FP16StorageHead):
         ):
             return None
         rows = hidden_states.numel() // hidden_states.shape[-1]
-        if not 1 <= rows <= 8:
+        if not 1 <= rows <= 24:
             return None
         load_hy4_sm70_operator("w8_head_top1_pair")
         x_2d = hidden_states.reshape(rows, hidden_states.shape[-1]).half().contiguous()

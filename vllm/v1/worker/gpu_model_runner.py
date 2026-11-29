@@ -4984,7 +4984,14 @@ class GPUModelRunner(
         """
         drafter = self.drafter
         deferred = getattr(self, "_hy4_dfly_deferred", None)
-        if deferred is None or len(deferred[0]) != 1:
+        if deferred is None:
+            drafter.late = None
+            return scheduler_output
+        if len(deferred[0]) > 1:
+            # Consume the batched late confidence copy cleanly.
+            drafter.late_scores_batch()
+            return scheduler_output
+        if len(deferred[0]) != 1:
             drafter.late = None
             return scheduler_output
         (req_id,) = deferred[0]
@@ -5031,10 +5038,13 @@ class GPUModelRunner(
         scheduled = scheduler_output.scheduled_spec_decode_tokens
         targets: list[int] = []
         sources: list[int] = []
+        uniform_ok = num_reqs > 1 and len(rows) == num_reqs
+        uniform_count = -1
         for index, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
             row = rows.get(req_id)
             count = len(scheduled.get(req_id, ()))
             if row is None or count == 0:
+                uniform_ok = False
                 continue
             if count > width:
                 raise RuntimeError("DFly scheduled more drafts than it proposed")
@@ -5044,8 +5054,20 @@ class GPUModelRunner(
                 # as the picker without staging gather indices from the host.
                 self.input_ids.gpu[end - count : end].copy_(proposed[row, :count])
                 return
+            if uniform_ok:
+                if uniform_count == -1:
+                    uniform_count = count
+                if row != index or count != uniform_count or end != (index + 1) * (count + 1):
+                    uniform_ok = False
             targets.extend(range(end - count, end))
             sources.extend(range(row * width, row * width + count))
+        if uniform_ok and uniform_count > 0:
+            # Fast zero-alloc 2D copy on the same stream as the picker.
+            stride = uniform_count + 1
+            self.input_ids.gpu[: num_reqs * stride].view(num_reqs, stride)[:, 1:].copy_(
+                proposed[:, :uniform_count]
+            )
+            return
         if not targets:
             return
         index = torch.tensor(
@@ -6609,30 +6631,45 @@ class GPUModelRunner(
         # target_logits_indices:    [  0,   1,   2,   5,   6,   9]
         # bonus_logits_indices:     [  3,   4,   7,   8,  10]
 
-        # Fast C1 decode path: reuse cached device index tensors & zero-copy draft slice.
-        if len(num_draft_tokens) == 1:
+        # Fast uniform decode path (B=1..8): reuse cached device index tensors & zero pageable H2D.
+        b_cnt = len(num_draft_tokens)
+        if 1 <= b_cnt <= 8:
             d = int(num_draft_tokens[0])
-            tot = int(cu_num_scheduled_tokens[0])
-            if tot == d + 1 and d >= 0:
+            stride = d + 1
+            if d >= 0 and all(
+                int(num_draft_tokens[i]) == d
+                and int(cu_num_scheduled_tokens[i]) == (i + 1) * stride
+                for i in range(b_cnt)
+            ):
                 cache = getattr(self, "_hy4_c1_spec_meta_cache", None)
                 if cache is None:
                     cache = {}
                     self._hy4_c1_spec_meta_cache = cache
-                cached = cache.get(d)
+                key = (b_cnt, d)
+                cached = cache.get(key)
                 if cached is None:
-                    cached = (
-                        torch.tensor([d], dtype=torch.int32, device=self.device),
-                        torch.tensor([d + 1], dtype=torch.int32, device=self.device),
-                        torch.arange(d + 1, dtype=torch.int32, device=self.device),
-                        torch.arange(d, dtype=torch.int32, device=self.device),
-                        torch.tensor([d], dtype=torch.int32, device=self.device),
-                    )
-                    cache[d] = cached
-                cu_d, cu_s, log_i, targ_i, bon_i = cached
-                draft_ids = self.input_ids.gpu[1 : d + 1]
+                    cu_d = torch.arange(1, b_cnt + 1, dtype=torch.int32, device=self.device) * d
+                    cu_s = torch.arange(1, b_cnt + 1, dtype=torch.int32, device=self.device) * stride
+                    log_i = torch.arange(b_cnt * stride, dtype=torch.int32, device=self.device)
+                    if d > 0:
+                        base = torch.arange(b_cnt, dtype=torch.int32, device=self.device)[:, None] * stride
+                        offs = torch.arange(d, dtype=torch.int32, device=self.device)[None, :]
+                        targ_i = (base + offs).reshape(-1).contiguous()
+                    else:
+                        targ_i = torch.empty((0,), dtype=torch.int32, device=self.device)
+                    bon_i = cu_s - 1
+                    cached = (cu_d, cu_s, log_i, targ_i, bon_i, [d] * b_cnt)
+                    cache[key] = cached
+                cu_d, cu_s, log_i, targ_i, bon_i, d_list = cached
+                if b_cnt == 1:
+                    draft_ids = self.input_ids.gpu[1 : d + 1]
+                elif d == 0:
+                    draft_ids = self.input_ids.gpu[:0]
+                else:
+                    draft_ids = self.input_ids.gpu[: b_cnt * stride].view(b_cnt, stride)[:, 1:].reshape(-1)
                 return SpecDecodeMetadata(
                     draft_token_ids=draft_ids,
-                    num_draft_tokens=[d],
+                    num_draft_tokens=d_list,
                     cu_num_draft_tokens=cu_d,
                     cu_num_sampled_tokens=cu_s,
                     target_logits_indices=targ_i,
@@ -10485,7 +10522,7 @@ class GPUModelRunner(
                 # waiting only on verify+sampling, then launch DFly score +
                 # pickers immediately on the default stream with zero host sync.
                 sampled_gpu = sampler_output.sampled_token_ids
-                w = sampled_gpu.shape[-1]
+                b_rows, w = int(sampled_gpu.shape[0]), int(sampled_gpu.shape[-1])
                 d2h_stream = getattr(self, "_hy4_dfly_d2h_stream", None)
                 if d2h_stream is None:
                     d2h_stream = torch.cuda.Stream(device=self.device)
@@ -10493,21 +10530,25 @@ class GPUModelRunner(
                     self._hy4_dfly_verify_done = torch.cuda.Event()
                     self._hy4_dfly_d2h_done = torch.cuda.Event()
                     self._hy4_dfly_sampled_cpu = torch.empty(
-                        (1, 8),
+                        (max(4, b_rows), max(8, w)),
                         dtype=sampled_gpu.dtype,
                         device="cpu",
                         pin_memory=True,
                     )
-                if self._hy4_dfly_sampled_cpu.shape[1] < w or self._hy4_dfly_sampled_cpu.dtype != sampled_gpu.dtype:
+                if (
+                    self._hy4_dfly_sampled_cpu.shape[0] < b_rows
+                    or self._hy4_dfly_sampled_cpu.shape[1] < w
+                    or self._hy4_dfly_sampled_cpu.dtype != sampled_gpu.dtype
+                ):
                     self._hy4_dfly_sampled_cpu = torch.empty(
-                        (1, max(8, w)),
+                        (max(4, b_rows), max(8, w)),
                         dtype=sampled_gpu.dtype,
                         device="cpu",
                         pin_memory=True,
                     )
                 default_stream = torch.cuda.current_stream()
                 self._hy4_dfly_verify_done.record(default_stream)
-                sampled_cpu_view = self._hy4_dfly_sampled_cpu[:, :w]
+                sampled_cpu_view = self._hy4_dfly_sampled_cpu[:b_rows, :w]
                 with torch.cuda.stream(d2h_stream):
                     d2h_stream.wait_event(self._hy4_dfly_verify_done)
                     sampled_cpu_view.copy_(sampled_gpu, non_blocking=True)
@@ -10582,7 +10623,8 @@ class GPUModelRunner(
                 prefetched_sampled=hy4_dfly_prefetched_sampled,
             )
             if hy4_dfly_gpu_staged and (
-                not valid_sampled_token_ids or not valid_sampled_token_ids[0]
+                not valid_sampled_token_ids
+                or any(not ids for ids in valid_sampled_token_ids)
             ):
                 self._hy4_dfly_deferred = None
                 cast("DFlyProposer", self.drafter).late = None

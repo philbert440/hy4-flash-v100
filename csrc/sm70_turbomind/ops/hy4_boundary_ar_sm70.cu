@@ -158,7 +158,7 @@ at::Tensor ar_finish_norm(const at::Tensor& partial,
                           double epsilon, at::IntArrayRef peers, int64_t rank) {
   TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == at::kFloat &&
                   partial.dim() == 3 && partial.size(0) >= 2 &&
-                  partial.size(1) >= 1 && partial.size(1) <= 8 &&
+                  partial.size(1) >= 1 && partial.size(1) <= 24 &&
                   partial.size(2) == kHidden && partial.is_contiguous() &&
                   weight.device() == partial.device() && weight.scalar_type() == at::kHalf &&
                   weight.dim() == 1 && weight.size(0) == kHidden &&
@@ -209,7 +209,7 @@ at::Tensor ar_norm(const at::Tensor& input,
                    double epsilon, at::IntArrayRef peers, int64_t rank) {
   TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&
                   input.dim() == 2 && input.size(1) == kHidden &&
-                  input.size(0) >= 1 && input.size(0) <= 8 &&
+                  input.size(0) >= 1 && input.size(0) <= 24 &&
                   input.is_contiguous() && input.storage_offset() % Pack::size == 0 &&
                   weight.device() == input.device() && weight.scalar_type() == at::kHalf &&
                   weight.dim() == 1 && weight.size(0) == kHidden &&

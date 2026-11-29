@@ -73,6 +73,28 @@ def verify_top_tokens(top_tokens, metadata, vocab_size: int = 129280):
     """Match the ordinary greedy rejection sampler, including its -1 padding."""
     num_reqs = len(metadata.num_draft_tokens)
     stride = metadata.max_spec_len + 1
+    if top_tokens.is_cuda:
+        op = getattr(getattr(torch.ops, "hy4_sm70", None), "hy4_verify_top_tokens", None)
+        if op is None:
+            try:
+                from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                    load_hy4_sm70_operator,
+                )
+                load_hy4_sm70_operator("hy4_verify_top_tokens")
+                op = torch.ops.hy4_sm70.hy4_verify_top_tokens
+            except Exception:
+                op = None
+        if op is not None:
+            return op(
+                top_tokens,
+                metadata.target_logits_indices,
+                metadata.bonus_logits_indices,
+                metadata.draft_token_ids,
+                metadata.cu_num_draft_tokens,
+                num_reqs,
+                stride,
+                int(vocab_size),
+            )
     output = torch.empty(
         (num_reqs, stride), dtype=torch.int32, device=top_tokens.device
     )

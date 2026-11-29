@@ -757,10 +757,12 @@ constexpr int kQBTilesPerHead = (kQkNope + kRopeDim) / kNarrowTile;
 constexpr int kUKTilesPerHead = kKvRank / kNarrowTile;
 
 // Match the K split and quadpair reduction of slice16 with one N tile.
+template <int RB = 1>
 __device__ __forceinline__ void project_narrow_tile(
     const half* x, const uint8_t* weights, int rows, int cols, int k, int col,
     int k_begin, int k_end, volatile float* red) {
   __syncwarp();
+  constexpr int kRows = RB * kNarrowRows;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int quad = (lane >> 2) & 3;
@@ -770,43 +772,49 @@ __device__ __forceinline__ void project_narrow_tile(
   const int begin = k_begin / 16 + split * chunks / kSplits;
   const int end = k_begin / 16 + (split + 1) * chunks / kSplits;
   const int steps = (chunks + kSplits - 1) / kSplits;
-  float accum[1][8] = {};
-  hy4_w8::warp_project<1, false>(
+  float accum[RB][8] = {};
+  hy4_w8::warp_project<RB, false>(
       x, weights, rows, cols, k, col / kNarrowTile, begin, end, steps, accum);
 
   // Masked activation loads can diverge between Volta lanes.
   __syncwarp();
   const int base_lane = lane & ~12;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float sum = __shfl_sync(0xffffffffu, accum[0][i], base_lane);
+  for (int rb = 0; rb < RB; ++rb) {
 #pragma unroll
-    for (int q = 1; q < 4; ++q) {
-      sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, accum[0][i], base_lane | (q << 2)));
-    }
-    if (quad == 0) {
-      const int row = hy4_w8::acc_row(i, lane);
-      const int slot = hy4_w8::acc_col(i, lane);
-      red[(warp * kNarrowRows + row) * kNarrowTile + slot] = sum;
+    for (int i = 0; i < 8; ++i) {
+      float sum = __shfl_sync(0xffffffffu, accum[rb][i], base_lane);
+#pragma unroll
+      for (int q = 1; q < 4; ++q) {
+        sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, accum[rb][i], base_lane | (q << 2)));
+      }
+      if (quad == 0) {
+        const int row = rb * kNarrowRows + hy4_w8::acc_row(i, lane);
+        const int slot = hy4_w8::acc_col(i, lane);
+        red[(warp * kRows + row) * kNarrowTile + slot] = sum;
+      }
     }
   }
   __syncthreads();
 }
 
+template <int RB = 1>
 __device__ __forceinline__ float reduce_narrow_tile(
     volatile float* red, int row, int col) {
+  constexpr int kRows = RB * kNarrowRows;
   float total = red[row * kNarrowTile + col];
 #pragma unroll
   for (int warp = 1; warp < kWarpsK; ++warp) {
-    total = __fadd_rn(total, red[(warp * kNarrowRows + row) * kNarrowTile + col]);
+    total = __fadd_rn(total, red[(warp * kRows + row) * kNarrowTile + col]);
   }
   return total;
 }
 
-__global__ void __launch_bounds__(kNarrowThreads, 8)
+template <int RB>
+__global__ void __launch_bounds__(kNarrowThreads, RB == 1 ? 8 : 4)
 hy4_prep_inputs_narrow(const AttnPrepParams p) {
   __syncwarp();
-  __shared__ volatile float red[kWarpsK * kNarrowRows * kNarrowTile];
+  __shared__ volatile float red[kWarpsK * RB * kNarrowRows * kNarrowTile];
   const int tile = blockIdx.x;
   const int gate_dim = p.heads * kVHead;
   const bool tail = p.heads == 16 && tile >= kNarrowTailFirst;
@@ -849,12 +857,13 @@ hy4_prep_inputs_narrow(const AttnPrepParams p) {
     cols = gate_dim;
     start_col = (tile - kGateFirst) * kNarrowTile;
   }
-  project_narrow_tile(
+  project_narrow_tile<RB>(
       p.x_in, weights, p.m, cols, kHidden, start_col, k_begin, k_end, red);
-  const int row = threadIdx.x / kNarrowTile;
-  const int col = threadIdx.x % kNarrowTile;
-  if (row < p.m) {
-    const float accum = reduce_narrow_tile(red, row, col);
+  const int total_elems = p.m * kNarrowTile;
+  for (int idx = threadIdx.x; idx < total_elems; idx += kNarrowThreads) {
+    const int row = idx / kNarrowTile;
+    const int col = idx % kNarrowTile;
+    const float accum = reduce_narrow_tile<RB>(red, row, col);
     if (tail) {
       partial[row * kTileN + col] = accum;
     } else {
@@ -933,33 +942,36 @@ hy4_prep_norms(const AttnPrepParams p) {
   }
 }
 
-__global__ void __launch_bounds__(kNarrowThreads, 8)
+template <int RB>
+__global__ void __launch_bounds__(kNarrowThreads, RB == 1 ? 8 : 4)
 hy4_prep_qb_narrow(const AttnPrepParams p) {
   __syncwarp();
-  __shared__ volatile float red[kWarpsK * kNarrowRows * kNarrowTile];
+  __shared__ volatile float red[kWarpsK * RB * kNarrowRows * kNarrowTile];
   const int tile = blockIdx.x;
   const int head = tile / kQBTilesPerHead;
   const int d = (tile % kQBTilesPerHead) * kNarrowTile;
-  project_narrow_tile(
+  project_narrow_tile<RB>(
       p.q_c_out, p.qb8, p.m, p.heads * (kQkNope + kRopeDim), kQRank,
       tile * kNarrowTile, 0, kQRank, red);
   if (d < kQkNope) {
-    const int row = threadIdx.x / kNarrowTile;
-    const int col = threadIdx.x % kNarrowTile;
-    if (row < p.m) {
+    const int total_elems = p.m * kNarrowTile;
+    for (int idx = threadIdx.x; idx < total_elems; idx += kNarrowThreads) {
+      const int row = idx / kNarrowTile;
+      const int col = idx % kNarrowTile;
       p.q_nope[(static_cast<size_t>(head) * p.m + row) * kQkNope + d + col] =
-          __float2half_rn(reduce_narrow_tile(red, row, col));
+          __float2half_rn(reduce_narrow_tile<RB>(red, row, col));
     }
   } else {
     constexpr int kPairs = kNarrowTile / 2;
-    const int row = threadIdx.x / kPairs;
-    const int pair = threadIdx.x % kPairs;
-    if (row < p.m) {
+    const int total_pairs = p.m * kPairs;
+    for (int idx = threadIdx.x; idx < total_pairs; idx += kNarrowThreads) {
+      const int row = idx / kPairs;
+      const int pair = idx % kPairs;
       const int even_col = pair * 2;
       const int odd_col = even_col + 1;
       const int offset = d - kQkNope;
-      const float even = __half2float(__float2half_rn(reduce_narrow_tile(red, row, even_col)));
-      const float odd = __half2float(__float2half_rn(reduce_narrow_tile(red, row, odd_col)));
+      const float even = __half2float(__float2half_rn(reduce_narrow_tile<RB>(red, row, even_col)));
+      const float odd = __half2float(__float2half_rn(reduce_narrow_tile<RB>(red, row, odd_col)));
       const int phase = row * (kRopeDim / 2) + offset / 2 + pair;
       const float cosine = __ldg(p.cos_buf + phase);
       const float sine = __ldg(p.sin_buf + phase);
@@ -973,23 +985,25 @@ hy4_prep_qb_narrow(const AttnPrepParams p) {
   }
 }
 
-__global__ void __launch_bounds__(kNarrowThreads, 8)
+template <int RB>
+__global__ void __launch_bounds__(kNarrowThreads, RB == 1 ? 8 : 4)
 hy4_prep_uk_narrow(const AttnPrepParams p) {
   __syncwarp();
-  __shared__ volatile float red[kWarpsK * kNarrowRows * kNarrowTile];
+  __shared__ volatile float red[kWarpsK * RB * kNarrowRows * kNarrowTile];
   const int tile = blockIdx.x;
   const int head = tile / kUKTilesPerHead;
   const int first_col = (tile % kUKTilesPerHead) * kNarrowTile;
   const half* x = p.q_nope + static_cast<size_t>(head) * p.m * kQkNope;
   const uint8_t* weights = p.uk8 + head * hy4_w8::matrix_bytes(kKvRank, kQkNope);
-  project_narrow_tile(
+  project_narrow_tile<RB>(
       x, weights, p.m, kKvRank, kQkNope, first_col, 0, kQkNope, red);
 
-  const int row = threadIdx.x / kNarrowTile;
-  const int col = threadIdx.x % kNarrowTile;
-  if (row < p.m) {
+  const int total_elems = p.m * kNarrowTile;
+  for (int idx = threadIdx.x; idx < total_elems; idx += kNarrowThreads) {
+    const int row = idx / kNarrowTile;
+    const int col = idx % kNarrowTile;
     p.q_out[(static_cast<size_t>(row) * p.heads + head) * kKvADim + first_col + col] =
-        __float2half_rn(reduce_narrow_tile(red, row, col));
+        __float2half_rn(reduce_narrow_tile<RB>(red, row, col));
   }
   if (p.indices) write_decode_indices<kNarrowThreads>(p);
 }
@@ -997,10 +1011,11 @@ hy4_prep_uk_narrow(const AttnPrepParams p) {
 
 // Bit-exact wide 32-col UK projection: K=192 = 12 chunks / 4 warps = 3 chunks/warp
 // (100% active threads vs 25% idle in uk_narrow, 4x fewer CTAs). Each chunk runs a
-// separate 1-chunk warp_project<1, false, true, 128> and accumulates via __fadd_rn
+// separate 1-chunk warp_project<RB, false, true, 128> and accumulates via __fadd_rn
 // in exact chunk order 0..2 / 3..5 / 6..8 / 9..11, matching project_narrow_tile's
 // 16-split FP32 reduction order bit-for-bit!
-__global__ void __launch_bounds__(128, 8)
+template <int RB>
+__global__ void __launch_bounds__(128, RB == 1 ? 8 : 4)
 hy4_prep_uk_wide32(const AttnPrepParams p) {
   __syncwarp();
   const int lane = threadIdx.x & 31;
@@ -1014,21 +1029,27 @@ hy4_prep_uk_wide32(const AttnPrepParams p) {
   const int begin = warp * 3;
   const half* x = p.q_nope + static_cast<size_t>(head) * p.m * kQkNope;
   const uint8_t* weights = p.uk8 + head * hy4_w8::matrix_bytes(kKvRank, kQkNope);
-  float acc[8] = {};
+  float acc[RB][8] = {};
 #pragma unroll
   for (int s = 0; s < 3; ++s) {
-    float chunk_acc[1][8] = {};
-    hy4_w8::warp_project<1, false, true, 128>(
+    float chunk_acc[RB][8] = {};
+    hy4_w8::warp_project<RB, false, true, 128>(
         x, weights, p.m, kKvRank, kQkNope, tile8, begin + s, begin + s + 1, 1, chunk_acc);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      acc[i] = __fadd_rn(acc[i], chunk_acc[0][i]);
+    for (int rb = 0; rb < RB; ++rb) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[rb][i] = __fadd_rn(acc[rb][i], chunk_acc[rb][i]);
+      }
     }
   }
-  __shared__ volatile float red[4][8][32];
+  __shared__ volatile float red[4][RB * 8][32];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    red[warp][hy4_w8::acc_row(i, lane)][quad * 8 + hy4_w8::acc_col(i, lane)] = acc[i];
+  for (int rb = 0; rb < RB; ++rb) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      red[warp][rb * 8 + hy4_w8::acc_row(i, lane)][quad * 8 + hy4_w8::acc_col(i, lane)] = acc[rb][i];
+    }
   }
   __syncthreads();
   const int local_col = threadIdx.x & 31;
@@ -1044,21 +1065,178 @@ hy4_prep_uk_wide32(const AttnPrepParams p) {
   if (p.indices) write_decode_indices<128>(p);
 }
 
-void launch_split_w8_prep(AttnPrepParams p, cudaStream_t stream) {
+// Wide 32-col input & QB projections (256 threads = 8 warps splitting K,
+// 4x fewer CTAs and 4x less activation traffic than narrow 8-col tiles, zero tail splits).
+template <int RB>
+__global__ void __launch_bounds__(256, 2)
+hy4_prep_inputs_wide32(const AttnPrepParams p) {
+  __syncwarp();
+  constexpr int kQTiles32 = kQRank / 32;        // 32
+  constexpr int kKVTiles32 = kKvADim / 32;      // 18
+  constexpr int kGateFirst32 = kQTiles32 + kKVTiles32;  // 50
+  const int tile = blockIdx.x;
+  const int gate_dim = p.heads * kVHead;
+  const bool gate = tile >= kGateFirst32;
+  const uint8_t* weights;
+  half* dest;
+  int cols;
+  int start_col;
+  if (tile < kQTiles32) {
+    weights = p.qa8;
+    dest = p.q_a_raw;
+    cols = kQRank;
+    start_col = tile * 32;
+  } else if (!gate) {
+    weights = p.kva8;
+    dest = p.kv_a_raw;
+    cols = kKvADim;
+    start_col = (tile - kQTiles32) * 32;
+  } else {
+    weights = p.gate8;
+    dest = p.gate_sig_out;
+    cols = gate_dim;
+    start_col = (tile - kGateFirst32) * 32;
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;  // 0..7
+  const int quad = (lane >> 2) & 3;
+  const int tile8 = (start_col >> 3) + quad;
+  constexpr int kChunksPerWarp = (kHidden / 16) / 8;  // 24
+  const int begin = warp * kChunksPerWarp;
+  float acc[RB][8] = {};
+  hy4_w8::warp_project<RB, false, true, 128>(
+      p.x_in, weights, p.m, cols, kHidden, tile8, begin, begin + kChunksPerWarp,
+      kChunksPerWarp, acc);
+  __shared__ volatile float red[8][RB * 8][32];
+#pragma unroll
+  for (int rb = 0; rb < RB; ++rb) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      red[warp][rb * 8 + hy4_w8::acc_row(i, lane)][quad * 8 + hy4_w8::acc_col(i, lane)] = acc[rb][i];
+    }
+  }
+  __syncthreads();
+  const int local_col = threadIdx.x & 31;
+  for (int row = warp; row < p.m; row += 8) {
+    float sum = red[0][row][local_col];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      sum = __fadd_rn(sum, red[w][row][local_col]);
+    }
+    half value = __float2half_rn(sum);
+    if (gate) {
+      const float x = __half2float(value);
+      value = __float2half_rn(1.0f / (1.0f + expf(-x)));
+    }
+    dest[row * cols + start_col + local_col] = value;
+  }
+}
+
+template <int RB>
+__global__ void __launch_bounds__(256, 2)
+hy4_prep_qb_wide32(const AttnPrepParams p) {
+  __syncwarp();
+  constexpr int kWideQBTiles = (kQkNope + kRopeDim) / 32;  // 8
+  const int b = blockIdx.x;
+  const int head = b / kWideQBTiles;
+  const int local_tile = b % kWideQBTiles;
+  const int d = local_tile * 32;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;  // 0..7
+  const int quad = (lane >> 2) & 3;
+  const int tile8 = b * 4 + quad;
+  constexpr int kChunksPerWarp = (kQRank / 16) / 8;  // 8
+  const int begin = warp * kChunksPerWarp;
+  float acc[RB][8] = {};
+  hy4_w8::warp_project<RB, false, true, 128>(
+      p.q_c_out, p.qb8, p.m, p.heads * (kQkNope + kRopeDim), kQRank,
+      tile8, begin, begin + kChunksPerWarp, kChunksPerWarp, acc);
+  __shared__ volatile float red[8][RB * 8][32];
+#pragma unroll
+  for (int rb = 0; rb < RB; ++rb) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      red[warp][rb * 8 + hy4_w8::acc_row(i, lane)][quad * 8 + hy4_w8::acc_col(i, lane)] = acc[rb][i];
+    }
+  }
+  __syncthreads();
+  const int local_col = threadIdx.x & 31;
+  if (d < kQkNope) {
+    for (int row = warp; row < p.m; row += 8) {
+      float sum = red[0][row][local_col];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        sum = __fadd_rn(sum, red[w][row][local_col]);
+      }
+      p.q_nope[(static_cast<size_t>(head) * p.m + row) * kQkNope + d + local_col] =
+          __float2half_rn(sum);
+    }
+  } else {
+    const int pair = local_col & 15;
+    const int row_base = warp * 2 + (local_col >> 4);
+    const int even_col = pair * 2;
+    const int odd_col = even_col + 1;
+    const int offset = d - kQkNope;
+    for (int row = row_base; row < p.m; row += 16) {
+      float es = red[0][row][even_col];
+      float os = red[0][row][odd_col];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) {
+        es = __fadd_rn(es, red[w][row][even_col]);
+        os = __fadd_rn(os, red[w][row][odd_col]);
+      }
+      const float even = __half2float(__float2half_rn(es));
+      const float odd = __half2float(__float2half_rn(os));
+      const int phase = row * (kRopeDim / 2) + offset / 2 + pair;
+      const float cosine = __ldg(p.cos_buf + phase);
+      const float sine = __ldg(p.sin_buf + phase);
+      const float rotated_even = __fsub_rn(__fmul_rn(even, cosine), __fmul_rn(odd, sine));
+      const float rotated_odd = __fadd_rn(__fmul_rn(odd, cosine), __fmul_rn(even, sine));
+      half* dest = p.q_out + (static_cast<size_t>(row) * p.heads + head) * kKvADim +
+          kKvRank + offset;
+      dest[even_col] = __float2half_rn(rotated_even);
+      dest[odd_col] = __float2half_rn(rotated_odd);
+    }
+  }
+}
+
+template <int RB>
+void launch_split_w8_prep_rb(AttnPrepParams p, cudaStream_t stream) {
   const bool swa = p.heads == 16;
-  const int input_blocks = swa ? kNarrowTailFirst + kNarrowTailTiles * kSwaTailSplits
-                               : kGateFirst + p.heads * kVHead / kNarrowTile;
-  const int norm_blocks = 2 * p.m + (swa ? kSwaTailTiles : 0);
-  hy4_prep_inputs_narrow<<<input_blocks, kNarrowThreads, 0, stream>>>(p);
-  hy4_prep_norms<<<norm_blocks, kThreads, 0, stream>>>(p);
-  hy4_prep_qb_narrow<<<p.heads * kQBTilesPerHead, kNarrowThreads, 0, stream>>>(p);
+  const char* wide_env = std::getenv("HY4_PREP_WIDE32");
+  const bool use_wide32 = (wide_env && wide_env[0] == '1')
+      ? true
+      : ((wide_env && wide_env[0] == '0') ? false : (RB >= 2));
+  if (use_wide32) {
+    const int input_blocks32 = (kQRank + kKvADim + p.heads * kVHead) / 32;
+    hy4_prep_inputs_wide32<RB><<<input_blocks32, 256, 0, stream>>>(p);
+    hy4_prep_norms<<<2 * p.m, kThreads, 0, stream>>>(p);
+    hy4_prep_qb_wide32<RB><<<p.heads * ((kQkNope + kRopeDim) / 32), 256, 0, stream>>>(p);
+  } else {
+    const int input_blocks = swa ? kNarrowTailFirst + kNarrowTailTiles * kSwaTailSplits
+                                 : kGateFirst + p.heads * kVHead / kNarrowTile;
+    const int norm_blocks = 2 * p.m + (swa ? kSwaTailTiles : 0);
+    hy4_prep_inputs_narrow<RB><<<input_blocks, kNarrowThreads, 0, stream>>>(p);
+    hy4_prep_norms<<<norm_blocks, kThreads, 0, stream>>>(p);
+    hy4_prep_qb_narrow<RB><<<p.heads * kQBTilesPerHead, kNarrowThreads, 0, stream>>>(p);
+  }
   const char* uk_env = std::getenv("HY4_UK_WIDE32");
   if (!uk_env || uk_env[0] != '0') {
-    hy4_prep_uk_wide32<<<p.heads * (kKvRank / 32), 128, 0, stream>>>(p);
+    hy4_prep_uk_wide32<RB><<<p.heads * (kKvRank / 32), 128, 0, stream>>>(p);
   } else {
-    hy4_prep_uk_narrow<<<p.heads * kUKTilesPerHead, kNarrowThreads, 0, stream>>>(p);
+    hy4_prep_uk_narrow<RB><<<p.heads * kUKTilesPerHead, kNarrowThreads, 0, stream>>>(p);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_split_w8_prep(AttnPrepParams p, int rb, cudaStream_t stream) {
+  if (rb == 1) {
+    launch_split_w8_prep_rb<1>(p, stream);
+  } else if (rb == 2) {
+    launch_split_w8_prep_rb<2>(p, stream);
+  } else {
+    launch_split_w8_prep_rb<3>(p, stream);
+  }
 }
 
 template <int RB, bool FuseInputNorm, bool W8>
@@ -1235,9 +1413,9 @@ void attn_qkv_prep_sm70(
   const bool split = split_w8.value_or(
       split_w8_env && split_w8_env[0] == '1' && split_w8_env[1] == '\0');
   if (split &&
-      rb == 1 && !fuse_in_norm && (heads == 8 || heads == 16) &&
+      rb >= 1 && rb <= 3 && !fuse_in_norm && (heads == 8 || heads == 16) &&
       p.qa8 && p.kva8 && p.gate8 && p.qb8 && p.uk8) {
-    launch_split_w8_prep(p, stream);
+    launch_split_w8_prep(p, rb, stream);
     return;
   }
   const auto launch = [&](auto packed) {

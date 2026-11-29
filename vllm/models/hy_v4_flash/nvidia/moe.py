@@ -288,7 +288,7 @@ class HYV4FlashMoE(HYV4MoEFused):
             and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim == 2
-            and 1 <= x.shape[0] <= 8
+            and 1 <= x.shape[0] <= 24
             and x.shape[1] == 3072
             and x.is_contiguous()
             and x.storage_offset() % 8 == 0
@@ -446,6 +446,65 @@ class HYV4FlashMoE(HYV4MoEFused):
                             routed, self.combine_output_norm, shared
                         )
                     return reduce_norm(shared, self.combine_output_norm, routed)
+                if (
+                    self.shared_experts is not None
+                    and 9 <= hidden_states.shape[0] <= 24
+                    and self._can_use_moe_entry(hidden_states)
+                ):
+                    experts.ensure_moe_quant_config_init()
+                    load_hy4_sm70_operator("moe_entry")
+                    router = experts.router
+                    shared_runner = getattr(runner, "_shared_experts", None)
+                    aux_stream = getattr(shared_runner, "_stream", None)
+                    if aux_stream is not None:
+                        cur_stream = torch.cuda.current_stream()
+                        hidden_states.record_stream(aux_stream)
+                        aux_stream.wait_stream(cur_stream)
+                        with torch.cuda.stream(aux_stream):
+                            shared_out = self.shared_experts(hidden_states)
+                    else:
+                        shared_out = self.shared_experts(hidden_states)
+                    latent, weights, ids = torch.ops.hy4_sm70.moe_entry(
+                        hidden_states,
+                        self.routed_expert_down_proj.weight,
+                        self.gate.weight,
+                        router.e_score_correction_bias,
+                        1536,
+                        bool(router.renormalize),
+                        float(router.routed_scaling_factor),
+                    )
+                    routed = experts.quant_method.apply(
+                        experts, latent, weights, ids, None, None
+                    )
+                    up = self.routed_expert_up_proj
+                    use_finish_ar = (
+                        up is not None
+                        and routed.is_cuda
+                        and routed.dtype == torch.float16
+                        and routed.ndim == 2
+                        and routed.shape[1] == 1536
+                        and routed.is_contiguous()
+                        and routed.storage_offset() % 8 == 0
+                        and getattr(up, "_hy4_w8_shape", None) == (3072, 1536)
+                        and getattr(up.quant_method, "group_size", None) == 128
+                        and getattr(up, "bias", None) is None
+                        and up.weight.dtype == torch.uint8
+                        and can_fuse_reduce_norm(hidden_states, self.combine_output_norm)
+                    )
+                    if use_finish_ar:
+                        load_hy4_sm70_operator("w8_projection_partial")
+                        routed_partial = torch.ops.hy4_sm70.w8_projection_partial(
+                            routed, up.weight, 3072, 0
+                        )
+                        if aux_stream is not None:
+                            torch.cuda.current_stream().wait_stream(aux_stream)
+                        return reduce_finish_norm(
+                            routed_partial, self.combine_output_norm, shared_out
+                        )
+                    routed_out = runner.apply_routed_output_transform(routed)
+                    if aux_stream is not None:
+                        torch.cuda.current_stream().wait_stream(aux_stream)
+                    return reduce_norm(shared_out, self.combine_output_norm, routed_out)
                 routed, shared = experts.forward_partials(
                     hidden_states, self._router_logits(hidden_states)
                 )

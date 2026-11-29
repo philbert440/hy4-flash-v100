@@ -26,7 +26,9 @@ def small_rows(exact: bool = False) -> int:
     wide = speed_setting("HY4_DREV2_WIDE") or (
         exact and speed_setting("HY4_DREV2_WIDE_NORM")
     )
-    return 8 if wide and torch.cuda.is_current_stream_capturing() else 4
+    if wide and torch.cuda.is_current_stream_capturing():
+        return 24 if exact else 8
+    return 4
 
 
 def can_fuse_reduce_norm(x: torch.Tensor, norm: RMSNorm | None) -> bool:

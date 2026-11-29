@@ -411,7 +411,7 @@ class DFlyProposer:
                 ),
                 [self._history(attn, batch) for attn in self.target_attention.values()],
             )
-            if batch == 1 and self.confidence_mode != "off":
+            if batch <= 4 and self.confidence_mode != "off":
                 self.draft_graphs[batch] = self._capture_confidence_draft(inputs, pool)
                 continue
             self._draft_forward(
@@ -445,7 +445,8 @@ class DFlyProposer:
         with torch.cuda.graph(graph, pool=pool, stream=stream):
             hidden, confidence = score()
 
-        proposed = inputs.anchors.new_empty((1, QUERY_WIDTH - 1))
+        batch = int(inputs.anchors.shape[0])
+        proposed = inputs.anchors.new_empty((batch, QUERY_WIDTH - 1))
         previous = inputs.anchors
         token_graphs = []
         # Keep the backbone's fixed checkpoint geometry and only execute the
@@ -468,7 +469,26 @@ class DFlyProposer:
             token_graphs.append(token_graph)
 
         all_tokens_graph = None
-        if (
+        if batch > 1:
+            warm_prev = inputs.anchors
+            for offset in range(1, QUERY_WIDTH):
+                slot = proposed[:, offset - 1]
+                slot.copy_(self.backbone.pick_next(
+                    warm_hidden[:, offset], warm_prev, self.embed, self.logits,
+                    self.draft_head,
+                ))
+                warm_prev = slot
+            all_tokens_graph = torch.cuda.CUDAGraph()
+            prev_all = inputs.anchors
+            with torch.cuda.graph(all_tokens_graph, pool=pool, stream=stream):
+                for offset in range(1, QUERY_WIDTH):
+                    slot = proposed[:, offset - 1]
+                    slot.copy_(self.backbone.pick_next(
+                        hidden[:, offset], prev_all, self.embed, self.logits,
+                        self.draft_head,
+                    ))
+                    prev_all = slot
+        elif (
             self.confidence_mode == "variable"
             and not self.log_confidence
             and self.confidence_logit_threshold > -math.inf
@@ -529,6 +549,13 @@ class DFlyProposer:
         event.synchronize()
         return host[0].tolist()
 
+    def late_scores_batch(self) -> list[list[float]]:
+        """Wait for the pending batched late-width confidence copy."""
+        assert self.late is not None
+        (event, host), self.late = self.late, None
+        event.synchronize()
+        return host.tolist()
+
     def clear_graphs(self) -> None:
         self.verify_graphs.clear()
         self.plain_histories.clear()
@@ -575,24 +602,27 @@ class DFlyProposer:
     def can_propose_gpu_c1(self, num_reqs: int) -> bool:
         if (
             not self.gpu_stage
-            or num_reqs != 1
+            or num_reqs < 1
+            or num_reqs > 4
             or self.gate is not None
             or self.log_confidence
             or self.step is None
-            or len(self.step.sources) != 1
+            or len(self.step.sources) != num_reqs
         ):
             return False
         step = self.step
-        source = step.sources[0]
-        running = max(step.running or 0, 1)
-        if running != 1 or source.request_row != 0:
+        running = max(step.running or 0, num_reqs)
+        if running != num_reqs:
             return False
-        if source.optimistic_anchor + QUERY_WIDTH > self.max_len:
+        for i, source in enumerate(step.sources):
+            if source.request_row != i:
+                return False
+            if source.optimistic_anchor + QUERY_WIDTH > self.max_len:
+                return False
+        if not self.load_allows(num_reqs, num_reqs):
             return False
-        if not self.load_allows(1, 1):
-            return False
-        graph = self.draft_graphs.get(1)
-        return graph is not None and bool(graph.token_graphs)
+        graph = self.draft_graphs.get(num_reqs)
+        return graph is not None and graph.confidence is not None and bool(graph.token_graphs)
 
     def propose_gpu_c1(
         self,
@@ -601,11 +631,89 @@ class DFlyProposer:
         vocab_size: int,
     ) -> list[list[int]]:
         step, self.step = self.step, None
-        assert step is not None and len(step.sources) == 1
-        source = step.sources[0]
-        graph = self.draft_graphs[1]
+        assert step is not None
+        batch = len(step.sources)
+        graph = self.draft_graphs[batch]
         assert graph.confidence is not None and graph.token_graphs
         histories = [step.histories[layer] for layer in self.settings.target_layers]
+        if batch > 1:
+            stage_batch_op = getattr(self, "_fused_stage_batch_op", None)
+            if stage_batch_op is None and target_hidden.is_cuda:
+                from vllm.model_executor.layers.quantization.hy4_awq_union_sm70 import (
+                    load_hy4_sm70_operator,
+                )
+                load_hy4_sm70_operator("dfly_stage_batch_inputs")
+                stage_batch_op = torch.ops.hy4_sm70.dfly_stage_batch_inputs
+                self._fused_stage_batch_op = stage_batch_op
+                logger.info_once("Hy4 DFly2 fused batched GPU staging kernel enabled")
+            dst_slots = getattr(graph.inputs, "_dst_slots", None)
+            if dst_slots is None:
+                dst_slots = [dst.slots for dst in graph.inputs.histories]
+                dst_counts = [dst.counts for dst in graph.inputs.histories]
+                graph.inputs._dst_slots = dst_slots
+                graph.inputs._dst_counts = dst_counts
+            else:
+                dst_counts = graph.inputs._dst_counts
+            src_slots = [src.slots for src in histories]
+            src_counts = [src.counts for src in histories]
+            req_rows = [int(s.request_row) for s in step.sources]
+            num_drafts = [int(s.num_drafts) for s in step.sources]
+            pos_bases = [
+                int(s.optimistic_anchor - s.num_drafts)
+                + (int(step.position_deltas[s.request_row]) if step.position_deltas is not None else 0)
+                for s in step.sources
+            ]
+            hidden_bases = [int(s.first_query_row) for s in step.sources]
+            snap_bases = [
+                int(s.first_query_row if step.full_snapshot else s.first_candidate)
+                for s in step.sources
+            ]
+            stage_batch_op(
+                sampled_token_ids.contiguous(),
+                target_hidden.contiguous(),
+                graph.inputs.anchors,
+                graph.inputs.positions,
+                graph.inputs.hidden,
+                src_slots,
+                dst_slots,
+                src_counts,
+                dst_counts,
+                int(vocab_size),
+                req_rows,
+                num_drafts,
+                pos_bases,
+                hidden_bases,
+                snap_bases,
+            )
+            graph.graph.replay()
+            late_hosts = getattr(self, "_late_host_by_b", None)
+            if late_hosts is None:
+                late_hosts = {}
+                self._late_host_by_b = late_hosts
+            late_host = late_hosts.get(batch)
+            if late_host is None:
+                late_host = torch.empty(
+                    graph.confidence.shape,
+                    dtype=graph.confidence.dtype,
+                    device="cpu",
+                    pin_memory=torch.device(self.device).type == "cuda",
+                )
+                late_hosts[batch] = late_host
+            late_host.copy_(graph.confidence, non_blocking=True)
+            event = getattr(self, "_late_event", None)
+            if event is None:
+                event = torch.cuda.Event()
+                self._late_event = event
+            event.record()
+            if graph.all_tokens_graph is not None:
+                graph.all_tokens_graph.replay()
+            else:
+                for token_graph in graph.token_graphs:
+                    token_graph.replay()
+            self.late = (event, late_host)
+            self.deferred = (tuple(range(batch)), graph.proposed)
+            return [[0] * (QUERY_WIDTH - 1) for _ in range(batch)]
+        source = step.sources[0]
         snap_base = (
             source.first_query_row if step.full_snapshot else source.first_candidate
         )

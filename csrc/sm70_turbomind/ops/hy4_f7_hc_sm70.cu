@@ -437,7 +437,7 @@ template <bool HasPrevious, bool Normalize>
 void launch(Bridge p, int sms, bool split_big_mix) {
   if constexpr (Normalize) {
     const char* disable_fused = std::getenv("HY4_NO_BRIDGE_FUSED");
-    if ((!disable_fused || disable_fused[0] == '0') && p.rows <= 8) {
+    if ((!disable_fused || disable_fused[0] == '0') && p.rows <= 24) {
       int dev = 0;
       C10_CUDA_CHECK(cudaGetDevice(&dev));
       const auto stream = at::cuda::getCurrentCUDAStream();
@@ -491,7 +491,7 @@ Result run_bridge(const at::Tensor& residual,
                 matches(*previous_post, residual, at::kFloat, {rows, kChannels}))),
               "F7 iHC bridge tensor contract");
   if constexpr (Normalize) {
-    TORCH_CHECK(rows <= 8 && matches(rms_weight, residual, at::kHalf, {kHidden}) &&
+    TORCH_CHECK(rows <= 24 && matches(rms_weight, residual, at::kHalf, {kHidden}) &&
                     rms_weight.storage_offset() % 8 == 0,
                 "Hy4 fused bridge RMSNorm tensor contract");
   }

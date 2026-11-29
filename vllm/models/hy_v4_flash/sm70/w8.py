@@ -115,7 +115,7 @@ def project(
     cuda_unpack: bool | None = None,
     fused_finish: bool | None = None,
 ) -> torch.Tensor:
-    if x.is_cuda and x.dtype == torch.float16 and 1 <= x.shape[-2] <= 8:
+    if x.is_cuda and x.dtype == torch.float16 and 1 <= x.shape[-2] <= 24:
         x = x.contiguous()
         if x.storage_offset() % 8 != 0:
             x = x.clone()

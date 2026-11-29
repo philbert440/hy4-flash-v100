@@ -1805,23 +1805,25 @@ __global__ void __launch_bounds__(Threads, 8)
   dst[d] = __float2half_rn(num * inv_denom);
 }
 
-__global__ void __launch_bounds__(kNarrowMergeThreads, 8)
+template <int RB = 1>
+__global__ void __launch_bounds__(kNarrowMergeThreads, RB == 1 ? 8 : 4)
     hy4_attn_v_gate_w8_narrow_kernel(const MergeVGateParams p) {
-  __shared__ volatile float red[kWarpsK * 8 * kNarrowMergeCols];
+  constexpr int kRows = RB * 8;
+  __shared__ volatile float red[kWarpsK * kRows * kNarrowMergeCols];
   const int tid = threadIdx.x;
   const int head = blockIdx.y;
   const int n0 = blockIdx.x * kNarrowMergeCols;
   const auto* w = p.uv8 + head * hy4_w8::matrix_bytes(kVHead, kKvRank);
   const half* x = p.o_latent + static_cast<size_t>(head) * p.m * kKvRank;
-  hy4_w8::slice16<1, false, kWarpsK, 1>(
+  hy4_w8::slice16<RB, false, kWarpsK, 1>(
       x, w, p.m, kVHead, kKvRank, n0, 0, kKvRank, red);
-  if (tid < p.m * kNarrowMergeCols) {
-    const int row = tid / kNarrowMergeCols;
-    const int col = tid % kNarrowMergeCols;
-    float v = red[tid];
+  for (int idx = tid; idx < p.m * kNarrowMergeCols; idx += kNarrowMergeThreads) {
+    const int row = idx / kNarrowMergeCols;
+    const int col = idx % kNarrowMergeCols;
+    float v = red[idx];
 #pragma unroll
     for (int warp = 1; warp < kWarpsK; ++warp) {
-      v = __fadd_rn(v, red[warp * 8 * kNarrowMergeCols + tid]);
+      v = __fadd_rn(v, red[warp * kRows * kNarrowMergeCols + idx]);
     }
     const int out_off = (row * p.heads + head) * kVHead + n0 + col;
     p.out[out_off] = __hmul(__float2half_rn(v), __ldg(p.gate_sig + out_off));
@@ -1850,15 +1852,20 @@ __global__ void __launch_bounds__(128, 8)
 void launch_w8_narrow_merge(MergeVGateParams p, cudaStream_t stream) {
   const char* mm_env = std::getenv("HY4_MERGE_MODE");
   const int mm = mm_env ? std::atoi(mm_env) : 2;
-  if (mm == 1) {
-    hy4_attn_merge_o_latent_kernel<128><<<dim3(kKvRank / 128, p.heads, p.m), 128, 0, stream>>>(p);
-    hy4_attn_v_gate_w8_narrow_kernel<<<dim3(kVHead / kNarrowMergeCols, p.heads), kNarrowMergeThreads, 0, stream>>>(p);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return;
-  }
-  if (mm == 2) {
-    hy4_attn_merge_o_latent_kernel<64><<<dim3(kKvRank / 64, p.heads, p.m), 64, 0, stream>>>(p);
-    hy4_attn_v_gate_w8_narrow_kernel<<<dim3(kVHead / kNarrowMergeCols, p.heads), kNarrowMergeThreads, 0, stream>>>(p);
+  if (mm == 1 || mm == 2) {
+    if (mm == 1) {
+      hy4_attn_merge_o_latent_kernel<128><<<dim3(kKvRank / 128, p.heads, p.m), 128, 0, stream>>>(p);
+    } else {
+      hy4_attn_merge_o_latent_kernel<64><<<dim3(kKvRank / 64, p.heads, p.m), 64, 0, stream>>>(p);
+    }
+    const dim3 vg_grid(kVHead / kNarrowMergeCols, p.heads);
+    if (p.m <= 8) {
+      hy4_attn_v_gate_w8_narrow_kernel<1><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+    } else if (p.m <= 16) {
+      hy4_attn_v_gate_w8_narrow_kernel<2><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+    } else {
+      hy4_attn_v_gate_w8_narrow_kernel<3><<<vg_grid, kNarrowMergeThreads, 0, stream>>>(p);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -1947,7 +1954,7 @@ void attn_merge_v_gate_sm70(
   TORCH_CHECK(!short_splits || (m == 1 && ws_splits >= kShortSplits));
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (w8 && m <= 8 && narrow_w8) {
+  if (w8 && m <= 24 && narrow_w8) {
     launch_w8_narrow_merge(p, stream);
     return;
   }
