@@ -804,8 +804,25 @@ class FlashCompressedIndexer(nn.Module):
                     lengths_c = (logical + 1).to(torch.int32)
                     slots_c = torch.zeros(rows_c, dtype=torch.int32, device=q.device)
                     fill_tail = self.dcp_group is not None
-                    aligned = (rows_c // 8) * 8
-                    if aligned > 0:
+                    if rows_c >= 64 and hasattr(torch.ops.hy4_idx_tc, "prefill_scores"):
+                        torch.ops.hy4_idx_tc.prefill_scores(
+                            q,
+                            w,
+                            pool,
+                            table.contiguous(),
+                            logits_buf[:, :groups] if fill_tail else logits_buf,
+                            lengths_c,
+                            self.ratio,
+                            self.history + 1,
+                            pages_per_block,
+                            self.dcp_world,
+                            self.dcp_rank,
+                            fill_tail,
+                        )
+                        aligned = rows_c
+                    else:
+                        aligned = (rows_c // 8) * 8
+                    if aligned > 0 and not (rows_c >= 64 and hasattr(torch.ops.hy4_idx_tc, "prefill_scores")):
                         tbl_a = table.unsqueeze(0).expand(aligned // 8, -1)
                         torch.ops.hy4_idx_tc.scores(
                             q[:aligned],

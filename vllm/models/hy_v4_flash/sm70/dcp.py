@@ -4,6 +4,8 @@
 
 """Hy4 Flash DCP selection and deferred attention sink."""
 
+import os
+
 import torch
 
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -63,9 +65,45 @@ def stable_topk_from_gathered_candidates_triton(
     tl.store(Out + row * K + offsets, tl.where(winners >= VALID, gids, -1))
 
 
+_DCP_IDX_TC_READY: bool | None = None
+
+
+def _has_dcp_idx_tc() -> bool:
+    global _DCP_IDX_TC_READY
+    if _DCP_IDX_TC_READY is not None:
+        return _DCP_IDX_TC_READY
+    try:
+        from vllm.models.hy_v4_flash.sm70.idx_tc import load_idx_tc
+
+        load_idx_tc()
+        _DCP_IDX_TC_READY = hasattr(
+            torch.ops.hy4_idx_tc, "dcp_select_pack"
+        ) and hasattr(torch.ops.hy4_idx_tc, "dcp_merge_sort_w2")
+    except Exception:
+        _DCP_IDX_TC_READY = False
+    return _DCP_IDX_TC_READY
+
+
 def select_history(
     logits: torch.Tensor, lengths: torch.Tensor, group: GroupCoordinator
 ) -> torch.Tensor:
+    if (
+        logits.is_cuda
+        and group.world_size == 2
+        and TOPK == 512
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and _has_dcp_idx_tc()
+    ):
+        rows = logits.shape[0]
+        packed = logits.new_empty((rows, TOPK, 2))
+        torch.ops.hy4_idx_tc.dcp_select_pack(
+            logits, lengths, packed, group.world_size, group.rank_in_group
+        )
+        gathered = group.all_gather(packed, dim=1)
+        out = logits.new_empty((rows, TOPK - 1), dtype=torch.int32)
+        torch.ops.hy4_idx_tc.dcp_merge_sort_w2(gathered, out)
+        return out
     rows, stride = logits.shape
     indices = logits.new_empty((rows, TOPK), dtype=torch.int32)
     torch.ops._C.qsa_lexicographic_topk(logits, lengths, indices, TOPK)
@@ -106,7 +144,7 @@ def merge_dcp_sm70(
     if (
         fused
         and latent.is_cuda
-        and latent.dtype == torch.float32
+        and latent.dtype in (torch.float16, torch.float32)
         and lse.dtype == torch.float32
         and dcp_group.world_size > 1
     ):
@@ -116,12 +154,34 @@ def merge_dcp_sm70(
         ws = dcp_group.world_size
         B, H, D = latent.shape
         h_per_rank = H // ws
+        use_fp16 = (
+            os.environ.get("HY4_DCP_A2A_FP16", "1") != "0"
+            and hasattr(torch.ops.hy4_f7_attn, "dcp_a2a_pack_fp16_sm70")
+        )
+        if use_fp16:
+            send_buf, recv_buf = _dcp_a2a_send_recv_buffers(
+                (ws, B, h_per_rank, D + 8),
+                device=latent.device,
+                dtype=torch.float16,
+            )
+            torch.ops.hy4_f7_attn.dcp_a2a_pack_fp16_sm70(latent, lse, send_buf)
+            work = dist.all_to_all_single(
+                recv_buf.view(-1),
+                send_buf.view(-1),
+                group=dcp_group.device_group,
+                async_op=True,
+            )
+            work.wait()
+            return torch.ops.hy4_f7_attn.dcp_a2a_combine_sink_fp16_sm70(
+                recv_buf, attn_sink
+            )
+        lat_f32 = latent if latent.dtype == torch.float32 else latent.float()
         send_buf, recv_buf = _dcp_a2a_send_recv_buffers(
             (ws, B, h_per_rank, D + 1),
             device=latent.device,
             dtype=torch.float32,
         )
-        torch.ops.hy4_f7_attn.dcp_a2a_pack_sm70(latent, lse, send_buf)
+        torch.ops.hy4_f7_attn.dcp_a2a_pack_sm70(lat_f32, lse, send_buf)
         work = dist.all_to_all_single(
             recv_buf.view(-1),
             send_buf.view(-1),

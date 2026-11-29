@@ -118,6 +118,9 @@ class HYV4FlashMLA(nn.Module):
         if self._dcp_fused_merge:
             load_hy4_f7_attn_operator("dcp_a2a_pack_sm70")
             load_hy4_f7_attn_operator("dcp_a2a_combine_sink_sm70")
+            load_hy4_f7_attn_operator("dcp_a2a_pack_fp16_sm70")
+            load_hy4_f7_attn_operator("dcp_a2a_combine_sink_fp16_sm70")
+            load_hy4_f7_attn_operator("paged_prefill_h16_dcp_sm70")
         attn_prefix = "swa_" if self.is_window_layer else ""
         self.num_heads = getattr(config, f"{attn_prefix}num_attention_heads")
         self.num_local_heads = self.num_heads // get_tensor_model_parallel_world_size()
@@ -407,8 +410,11 @@ class HYV4FlashAttention(HYV4FlashMLA):
         if self._pf_q_fuse:
             load_hy4_f7_attn_operator("bmm_q_rope_sm70")
         self._pf_dsa_bq = int(os.environ.get("HY4_PF_DSA_BQ", "64"))
+        self._pf_dsa_dcp_bq = int(os.environ.get("HY4_PF_DSA_DCP_BQ", "32"))
+        self._pf_dsa_dcp_max_u = int(os.environ.get("HY4_PF_DSA_DCP_MAX_U", "4096"))
+        self._pf_dsa_dcp_mode = os.environ.get("HY4_PF_DSA_DCP_MODE", "h16")
         self._pf_dsa_max_u = int(os.environ.get("HY4_PF_DSA_MAX_U", "16384"))
-        self._pf_dsa_max_len = int(os.environ.get("HY4_PF_DSA_MAX_LEN", "131072"))
+        self._pf_dsa_max_len = int(os.environ.get("HY4_PF_DSA_MAX_LEN", "524288"))
         self._pf_dsa_log = os.environ.get("HY4_PF_DSA_LOG", "0") == "1"
         self._dcp_splitk_cuda = bool(
             speed_setting("HY4_DCP_SPLITK_CUDA", vllm_config)
@@ -581,7 +587,6 @@ class HYV4FlashAttention(HYV4FlashMLA):
             and graph is None
             and q.is_cuda
             and not main.decode
-            and self.dcp_group is None
             and main.spans
             and (main.verification is None or not main.verification.pending)
             and not self._capture_dfly
@@ -611,6 +616,91 @@ class HYV4FlashAttention(HYV4FlashMLA):
                 indices,
                 decode_verification=False,
             )
+            if self.dcp_group is not None:
+                q_all = self.dcp_group.all_gather(q[:tokens].contiguous(), dim=1)
+                use_fp16_a2a = (
+                    os.environ.get("HY4_DCP_A2A_FP16", "1") != "0"
+                    and hasattr(torch.ops.hy4_f7_attn, "dcp_a2a_pack_fp16_sm70")
+                )
+                latent = q_all.new_empty(
+                    (tokens, q_all.shape[1], self.kv_lora_rank),
+                    dtype=torch.float16 if use_fp16_a2a else torch.float32,
+                )
+                lse = q_all.new_empty(q_all.shape[:2], dtype=torch.float32)
+                use_h16 = (
+                    self._pf_dsa_dcp_mode == "h16"
+                    and q_all.shape[1] == 16
+                    and self._pf_attn_fix in (0, 8)
+                    and hasattr(torch.ops.hy4_f7_attn, "paged_prefill_h16_dcp_sm70")
+                )
+                for req, (begin, end, prefix, length) in enumerate(main.spans):
+                    bt = main.block_table[req]
+                    local_len = (
+                        length + self.dcp_world - 1 - self.dcp_rank
+                    ) // self.dcp_world
+                    if use_h16:
+                        torch.ops.hy4_f7_attn.paged_prefill_h16_dcp_sm70(
+                            q_all[begin:end],
+                            cache,
+                            bt,
+                            indices[begin:end],
+                            latent[begin:end],
+                            lse[begin:end],
+                            self.scaling,
+                            self.dcp_world,
+                            self.dcp_rank,
+                            self._pf_attn_fix,
+                        )
+                    elif local_len <= self._pf_dsa_max_len:
+                        _hits, _fbs, _sum_u = torch.ops.hy4_f7_attn.dsa_prefill_union_sm70(
+                            q_all[begin:end],
+                            cache,
+                            bt,
+                            indices[begin:end],
+                            None,
+                            latent[begin:end],
+                            max(local_len, 1),
+                            self.scaling,
+                            self._pf_dsa_dcp_bq,
+                            self._pf_dsa_dcp_max_u,
+                            self._pf_attn_fix,
+                            lse[begin:end],
+                            self.dcp_world,
+                            self.dcp_rank,
+                        )
+                        if self._pf_dsa_log and self.dcp_rank == 0 and self.layer_idx == 0:
+                            print(f"[DSA_DCP] len={length} local={local_len} rows={end-begin} bq={self._pf_dsa_dcp_bq} max_u={self._pf_dsa_dcp_max_u} hits={_hits} fbs={_fbs} avg_u={_sum_u/max(1,_hits+_fbs):.0f}", flush=True)
+                    else:
+                        logical = (
+                            indices[begin:end, self.dcp_rank :: self.dcp_world]
+                            // self.dcp_world
+                        )
+                        live = logical >= 0
+                        cnt = live.sum(dim=-1, dtype=torch.int32)
+                        blks = bt[logical.clamp_min(0) // page]
+                        phys = (blks * page + logical % page).masked_fill(~live, -1)
+                        lat_fb = (
+                            latent[begin:end]
+                            if latent.dtype == torch.float32
+                            else q_all.new_empty(
+                                (end - begin, q_all.shape[1], self.kv_lora_rank),
+                                dtype=torch.float32,
+                            )
+                        )
+                        torch.ops.hy4_f7_attn.paged_prefill_sm70(
+                            q_all[begin:end],
+                            cache,
+                            phys.contiguous(),
+                            cnt,
+                            None,
+                            lat_fb,
+                            lse[begin:end],
+                            self.scaling,
+                            self._pf_attn_fix,
+                        )
+                        if latent.dtype != torch.float32:
+                            latent[begin:end].copy_(lat_fb.half())
+                return self._merge_dcp(latent, lse), False
             out = q.new_empty((tokens, self.num_local_heads, self.kv_lora_rank))
             for req, (begin, end, prefix, length) in enumerate(main.spans):
                 bt = main.block_table[req]
