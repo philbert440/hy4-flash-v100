@@ -994,6 +994,56 @@ hy4_prep_uk_narrow(const AttnPrepParams p) {
   if (p.indices) write_decode_indices<kNarrowThreads>(p);
 }
 
+
+// Bit-exact wide 32-col UK projection: K=192 = 12 chunks / 4 warps = 3 chunks/warp
+// (100% active threads vs 25% idle in uk_narrow, 4x fewer CTAs). Each chunk runs a
+// separate 1-chunk warp_project<1, false, true, 128> and accumulates via __fadd_rn
+// in exact chunk order 0..2 / 3..5 / 6..8 / 9..11, matching project_narrow_tile's
+// 16-split FP32 reduction order bit-for-bit!
+__global__ void __launch_bounds__(128, 8)
+hy4_prep_uk_wide32(const AttnPrepParams p) {
+  __syncwarp();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int quad = (lane >> 2) & 3;
+  constexpr int kWideUKTiles = kKvRank / 32;  // 16 tiles/head
+  const int b = blockIdx.x;
+  const int head = b / kWideUKTiles;
+  const int local_tile = b % kWideUKTiles;
+  const int tile8 = local_tile * 4 + quad;
+  const int begin = warp * 3;
+  const half* x = p.q_nope + static_cast<size_t>(head) * p.m * kQkNope;
+  const uint8_t* weights = p.uk8 + head * hy4_w8::matrix_bytes(kKvRank, kQkNope);
+  float acc[8] = {};
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    float chunk_acc[1][8] = {};
+    hy4_w8::warp_project<1, false, true, 128>(
+        x, weights, p.m, kKvRank, kQkNope, tile8, begin + s, begin + s + 1, 1, chunk_acc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[i] = __fadd_rn(acc[i], chunk_acc[0][i]);
+    }
+  }
+  __shared__ volatile float red[4][8][32];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    red[warp][hy4_w8::acc_row(i, lane)][quad * 8 + hy4_w8::acc_col(i, lane)] = acc[i];
+  }
+  __syncthreads();
+  const int local_col = threadIdx.x & 31;
+  const int col = local_tile * 32 + local_col;
+  for (int row = warp; row < p.m; row += 4) {
+    float sum = red[0][row][local_col];
+    sum = __fadd_rn(sum, red[1][row][local_col]);
+    sum = __fadd_rn(sum, red[2][row][local_col]);
+    sum = __fadd_rn(sum, red[3][row][local_col]);
+    p.q_out[(static_cast<size_t>(row) * p.heads + head) * kKvADim + col] =
+        __float2half_rn(sum);
+  }
+  if (p.indices) write_decode_indices<128>(p);
+}
+
 void launch_split_w8_prep(AttnPrepParams p, cudaStream_t stream) {
   const bool swa = p.heads == 16;
   const int input_blocks = swa ? kNarrowTailFirst + kNarrowTailTiles * kSwaTailSplits
@@ -1002,7 +1052,12 @@ void launch_split_w8_prep(AttnPrepParams p, cudaStream_t stream) {
   hy4_prep_inputs_narrow<<<input_blocks, kNarrowThreads, 0, stream>>>(p);
   hy4_prep_norms<<<norm_blocks, kThreads, 0, stream>>>(p);
   hy4_prep_qb_narrow<<<p.heads * kQBTilesPerHead, kNarrowThreads, 0, stream>>>(p);
-  hy4_prep_uk_narrow<<<p.heads * kUKTilesPerHead, kNarrowThreads, 0, stream>>>(p);
+  const char* uk_env = std::getenv("HY4_UK_WIDE32");
+  if (!uk_env || uk_env[0] != '0') {
+    hy4_prep_uk_wide32<<<p.heads * (kKvRank / 32), 128, 0, stream>>>(p);
+  } else {
+    hy4_prep_uk_narrow<<<p.heads * kUKTilesPerHead, kNarrowThreads, 0, stream>>>(p);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
