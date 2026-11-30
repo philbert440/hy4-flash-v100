@@ -120,14 +120,25 @@ def can_use_f7_attn_prep(
 ) -> bool:
     """Static shape/dtype/device admission check for Stage 1 (K1 + K2).
 
-    Explicitly falls back to today's path for:
-    - 3-coordinate image prompts (positions.ndim != 1)
+    Supports both 1D text positions [M] and 3-axis interleaved MRoPE positions
+    [3, M] (when module.mrope_section is present). Explicitly falls back to
+    today's path for:
     - bulk prefill / batches above 24 rows (M > 24)
     - CPU or non-FP16 activations
     - non-Hy4-flash head/rank dimensions
     """
     if not getattr(module, "_f7_attn_prep", False):
         return False
+    mrope_section = getattr(module, "mrope_section", None)
+    pos_ok = (
+        positions.ndim == 1 and positions.shape[0] == hidden_states.shape[0]
+    ) or (
+        positions.ndim == 2
+        and positions.shape[0] == 3
+        and positions.shape[1] == hidden_states.shape[0]
+        and mrope_section is not None
+        and len(mrope_section) >= 3
+    )
     if not (
         hidden_states.is_cuda
         and positions.is_cuda
@@ -135,8 +146,7 @@ def can_use_f7_attn_prep(
         and hidden_states.ndim == 2
         and hidden_states.shape[1] == F7_ATTN_HIDDEN
         and 1 <= hidden_states.shape[0] <= F7_ATTN_MAX_ROWS
-        and positions.ndim == 1
-        and positions.shape[0] == hidden_states.shape[0]
+        and pos_ok
         and positions.dtype in (torch.int64, torch.int32)
     ):
         return False
@@ -207,20 +217,37 @@ def compute_f7_rope_phases(
     positions: torch.Tensor,
     inv_freq: torch.Tensor,
     rope_theta: float,
+    mrope_section: tuple[int, int, int] | list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """K1: compute (or reuse within the current forward) FP32 cos/sin phases."""
     load_hy4_f7_attn_operator("rope_phases_sm70")
-    pos_c = positions if positions.is_contiguous() else positions.contiguous()
+    if positions.ndim == 2:
+        if positions.shape[0] != 3 or mrope_section is None or len(mrope_section) < 3:
+            raise ValueError("3-axis Hy4 positions need shape [3, M] and mrope_section")
+        m = positions.shape[1]
+        s1 = int(mrope_section[1])
+        s2 = int(mrope_section[2])
+    else:
+        m = positions.shape[0]
+        s1 = 0
+        s2 = 0
     cache = _get_phase_cache()
-    key = (id(positions), _tensor_version(positions), rope_theta, str(pos_c.device))
+    key = (
+        id(positions),
+        _tensor_version(positions),
+        rope_theta,
+        str(positions.device),
+        positions.ndim,
+        s1,
+        s2,
+    )
     if cache is not None and key in cache:
         return cache[key]
+    pos_c = positions if positions.is_contiguous() else positions.contiguous()
     inv_c = inv_freq if inv_freq.is_contiguous() else inv_freq.contiguous()
-    cos_out = torch.empty(
-        (pos_c.shape[0], inv_c.shape[0]), dtype=torch.float32, device=pos_c.device
-    )
+    cos_out = torch.empty((m, inv_c.shape[0]), dtype=torch.float32, device=pos_c.device)
     sin_out = torch.empty_like(cos_out)
-    torch.ops.hy4_f7_attn.rope_phases_sm70(pos_c, inv_c, cos_out, sin_out)
+    torch.ops.hy4_f7_attn.rope_phases_sm70(pos_c, inv_c, cos_out, sin_out, s1, s2)
     if cache is not None:
         cache[key] = (cos_out, sin_out)
     return cos_out, sin_out
@@ -249,7 +276,12 @@ def run_f7_attn_prep(
     heads = module.num_local_heads
     dev = x_c.device
 
-    cos, sin = compute_f7_rope_phases(positions, module.inv_freq, module._rope_theta)
+    cos, sin = compute_f7_rope_phases(
+        positions,
+        module.inv_freq,
+        module._rope_theta,
+        getattr(module, "mrope_section", None),
+    )
     w_uk_t = ensure_f7_prep_weights(module)
     scratch = get_f7_attn_scratch(dev)
 

@@ -232,14 +232,14 @@ class HYV4FlashMLA(nn.Module):
         kv_c = self.kv_a_layernorm(kv_c.contiguous())
         cos, sin = rotary_phases(positions, self.inv_freq, self.mrope_section)
         q_nope, q_pe = q.split((self.qk_nope_head_dim, self.qk_rope_head_dim), -1)
-        # Three-coordinate image positions and bulk prefill retain the
-        # original path. The launch width is stable within each CUDA graph.
+        # Bulk prefill retains the original path; both 1D text and 3-axis MRoPE
+        # decode/small-batch positions use the fused rotate-and-join kernel.
         fuse_positions = (
             self._fuse_text_positions
             and q.is_cuda
             and q.dtype == torch.float16
             and self.qk_rope_head_dim == 64
-            and positions.ndim == 1
+            and (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3))
             and 1 <= q.shape[0] <= 32
         )
         w_uk_t = getattr(self.kv_b_proj, "_hy4_w8_uk", None)

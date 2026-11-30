@@ -75,18 +75,50 @@ __global__ void hy4_rope_phases_kernel(
   sin_out[idx] = sinf(angle);
 }
 
+template <typename PosT>
+__global__ void hy4_mrope_phases_kernel(
+    const PosT* __restrict__ positions,  // [3, m] contiguous
+    const float* __restrict__ inv_freq,
+    float* __restrict__ cos_out,
+    float* __restrict__ sin_out,
+    int m,
+    int half_dim,
+    int s1_limit,
+    int s2_limit) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = m * half_dim;
+  if (idx >= total) return;
+  const int row = idx / half_dim;
+  const int col = idx - row * half_dim;
+  int axis = 0;
+  const int mod3 = col % 3;
+  if (mod3 == 1 && col < s1_limit) {
+    axis = 1;
+  } else if (mod3 == 2 && col < s2_limit) {
+    axis = 2;
+  }
+  const float pos = static_cast<float>(positions[axis * m + row]);
+  const float freq = __ldg(inv_freq + col);
+  const float angle = __fmul_rn(pos, freq);
+  cos_out[idx] = cosf(angle);
+  sin_out[idx] = sinf(angle);
+}
+
 void rope_phases_sm70(
     const at::Tensor& positions,
     const at::Tensor& inv_freq,
     at::Tensor& cos_out,
-    at::Tensor& sin_out) {
+    at::Tensor& sin_out,
+    int64_t mrope_s1,
+    int64_t mrope_s2) {
   TORCH_CHECK(positions.is_cuda() && inv_freq.is_cuda(), "CUDA tensors required");
-  TORCH_CHECK(positions.dim() == 1 && inv_freq.dim() == 1,
-              "rope_phases_sm70 expects 1D positions and 1D inv_freq");
+  const bool is_mrope = (positions.dim() == 2 && positions.size(0) == 3);
+  TORCH_CHECK((positions.dim() == 1 || is_mrope) && inv_freq.dim() == 1,
+              "rope_phases_sm70 expects 1D [M] or 2D [3, M] positions and 1D inv_freq");
   TORCH_CHECK(positions.is_contiguous() && inv_freq.is_contiguous(),
               "rope_phases_sm70 expects contiguous inputs");
   TORCH_CHECK(inv_freq.scalar_type() == at::kFloat, "inv_freq must be float32");
-  const int m = static_cast<int>(positions.size(0));
+  const int m = static_cast<int>(is_mrope ? positions.size(1) : positions.size(0));
   const int half_dim = static_cast<int>(inv_freq.size(0));
   if (m == 0 || half_dim == 0) return;
 
@@ -96,7 +128,27 @@ void rope_phases_sm70(
   const int threads = 128;
   const int blocks = (total + threads - 1) / threads;
 
-  if (positions.scalar_type() == at::kLong) {
+  if (is_mrope) {
+    const int s1_lim = static_cast<int>(mrope_s1 > 0 ? mrope_s1 * 3 : 0);
+    const int s2_lim = static_cast<int>(mrope_s2 > 0 ? mrope_s2 * 3 : 0);
+    if (positions.scalar_type() == at::kLong) {
+      hy4_mrope_phases_kernel<int64_t><<<blocks, threads, 0, stream>>>(
+          positions.const_data_ptr<int64_t>(),
+          inv_freq.const_data_ptr<float>(),
+          cos_out.mutable_data_ptr<float>(),
+          sin_out.mutable_data_ptr<float>(),
+          m, half_dim, s1_lim, s2_lim);
+    } else if (positions.scalar_type() == at::kInt) {
+      hy4_mrope_phases_kernel<int32_t><<<blocks, threads, 0, stream>>>(
+          positions.const_data_ptr<int32_t>(),
+          inv_freq.const_data_ptr<float>(),
+          cos_out.mutable_data_ptr<float>(),
+          sin_out.mutable_data_ptr<float>(),
+          m, half_dim, s1_lim, s2_lim);
+    } else {
+      TORCH_CHECK(false, "positions must be int64 or int32, got ", positions.scalar_type());
+    }
+  } else if (positions.scalar_type() == at::kLong) {
     hy4_rope_phases_kernel<int64_t><<<blocks, threads, 0, stream>>>(
         positions.const_data_ptr<int64_t>(),
         inv_freq.const_data_ptr<float>(),
@@ -122,10 +174,16 @@ void rope_phases_sm70_meta(
     const at::Tensor& positions,
     const at::Tensor& inv_freq,
     at::Tensor& cos_out,
-    at::Tensor& sin_out) {
-  TORCH_CHECK(positions.dim() == 1 && inv_freq.dim() == 1);
-  TORCH_CHECK(cos_out.sizes() == at::IntArrayRef({positions.size(0), inv_freq.size(0)}));
-  TORCH_CHECK(sin_out.sizes() == at::IntArrayRef({positions.size(0), inv_freq.size(0)}));
+    at::Tensor& sin_out,
+    int64_t mrope_s1,
+    int64_t mrope_s2) {
+  (void)mrope_s1;
+  (void)mrope_s2;
+  const bool is_mrope = (positions.dim() == 2 && positions.size(0) == 3);
+  TORCH_CHECK((positions.dim() == 1 || is_mrope) && inv_freq.dim() == 1);
+  const int64_t m = is_mrope ? positions.size(1) : positions.size(0);
+  TORCH_CHECK(cos_out.sizes() == at::IntArrayRef({m, inv_freq.size(0)}));
+  TORCH_CHECK(sin_out.sizes() == at::IntArrayRef({m, inv_freq.size(0)}));
 }
 
 // =============================================================================
@@ -1491,7 +1549,8 @@ void attn_qkv_prep_sm70_meta(
 TORCH_LIBRARY(hy4_f7_attn, m) {
   m.def(
       "rope_phases_sm70("
-      "Tensor positions, Tensor inv_freq, Tensor(a!) cos_out, Tensor(b!) sin_out) -> ()");
+      "Tensor positions, Tensor inv_freq, Tensor(a!) cos_out, Tensor(b!) sin_out, "
+      "int mrope_s1=0, int mrope_s2=0) -> ()");
   m.def(
       "attn_qkv_prep_sm70("
       "Tensor x_in, Tensor? gamma_in, Tensor cos_buf, Tensor sin_buf,"

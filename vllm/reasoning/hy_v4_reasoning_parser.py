@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, TypedDict
 
@@ -268,7 +270,17 @@ class HYV4ReasoningParser(ReasoningParser):
                 kwargs.get("reasoning_effort") or DEFAULT_REASONING_EFFORT
             )
         logger.debug("reasoning_effort for choosing parser: %s", reasoning_effort)
-        thinking = reasoning_effort != "no_think"
+        thinking = reasoning_effort not in ("no_think", "none")
+        if thinking and (
+            chat_kwargs.get("enable_thinking") is False
+            or kwargs.get("enable_thinking") is False
+        ):
+            tmpl = getattr(tokenizer, "chat_template", "") or ""
+            if (
+                "enable_thinking" in str(tmpl)
+                or os.environ.get("HY4_RESPECT_ENABLE_THINKING") == "1"
+            ):
+                thinking = False
 
         self._extractor = build_reasoning_extractor(tokenizer, thinking=thinking)
 

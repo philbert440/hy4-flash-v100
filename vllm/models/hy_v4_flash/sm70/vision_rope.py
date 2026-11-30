@@ -22,7 +22,7 @@ import torch
 from vllm.models.hy_v4_flash.sm70.image_process import (
     IMAGE_PAD_ID,
     MERGE_SIZE,
-    VIDEO_REJECTION,
+    VIDEO_PAD_ID,
 )
 from vllm.models.hy_v4_flash.sm70.rotary import (
     rotary_phases as mrope_phases,
@@ -59,16 +59,18 @@ def rope_index(
     mm_types: torch.Tensor,
     image_grid_thw: torch.Tensor | None = None,
     spatial_merge_size: int = MERGE_SIZE,
+    video_grid_thw: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Return [3, S] positions and mrope_delta for one sequence.
 
-    mm_types is 0 for text and 1 for an image pad. Video (2) is rejected.
+    mm_types is 0 for text, 1 for an image pad, and 2 for a video pad.
     A pure text sequence is arange on all three axes and delta 0.
     """
     device = input_ids.device
     pieces = []
     current = 0
-    grids = iter(image_grid_thw if image_grid_thw is not None else [])
+    image_grids = iter(image_grid_thw if image_grid_thw is not None else [])
+    video_grids = iter(video_grid_thw if video_grid_thw is not None else [])
     grouped = itertools.groupby(enumerate(mm_types.tolist()), lambda item: item[1])
     for modality, group in grouped:
         group = list(group)
@@ -81,9 +83,12 @@ def rope_index(
             )
             current += length
             continue
-        if modality != 1:
-            raise ValueError(VIDEO_REJECTION)
-        grid = next(grids)
+        if modality == 1:
+            grid = next(image_grids)
+        elif modality == 2:
+            grid = next(video_grids)
+        else:
+            raise ValueError(f"Unsupported Hy4 modality type: {modality}")
         vision = vision_position_ids(current, grid, spatial_merge_size, device)
         pieces.append(vision)
         current = int(vision.max().item()) + 1
@@ -92,8 +97,13 @@ def rope_index(
     return positions, delta
 
 
-def mm_types_for_ids(input_ids: torch.Tensor, image_pad_id: int = IMAGE_PAD_ID) -> torch.Tensor:
-    return (input_ids == image_pad_id).to(dtype=torch.int)
+def mm_types_for_ids(
+    input_ids: torch.Tensor,
+    image_pad_id: int = IMAGE_PAD_ID,
+    video_pad_id: int = VIDEO_PAD_ID,
+) -> torch.Tensor:
+    types = (input_ids == image_pad_id).to(dtype=torch.int)
+    return torch.where(input_ids == video_pad_id, 2, types)
 
 
 def raw_lookback(

@@ -143,9 +143,6 @@ def _exclusions(
     text = model.hf_text_config
     parallel = config.parallel_config
     reasons = {}
-    if model.uses_mrope:
-        for name in ("VLLM_HY4_POSITION_FUSION", "HY4_F7_ATTN_PREP"):
-            reasons[name] = "unsupported for image positions"
     if parallel.decode_context_parallel_size > 1 and not (
         envs.HY4_DCP_SWA_FAST or (defaults and defaults.get("HY4_DCP_SWA_FAST", False))
     ):
